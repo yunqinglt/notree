@@ -1,0 +1,315 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<notebook version="1" id="nb_notree_architecture" title="Notree 架构设计">
+  <faces>
+    <face id="f_vision" type="note" title="Notree 是什么" x="80" y="120" width="460" height="300">
+      <note format="markdown"><![CDATA[
+# Notree 是什么
+
+以**代码仓库为根**、以**无限画布为表达层**的本地文档系统。
+
+- 仓库提供文件之**树**，侧栏如实呈现。
+- 笔记表达之**图**：面（Face）承载内容，线（Connector）表达关系，区域（Frame）做空间分组。
+- 文档与代码同仓共生：笔记默认写入 `docs/`，源码留在原位，只以相对路径引用。
+- 名字的由来：Notree —— 笔记不必长成树。
+
+这份架构说明本身就是一张 Notree 画布。
+]]></note>
+    </face>
+    <face id="f_principles" type="note" title="设计原则" x="80" y="460" width="460" height="400">
+      <note format="markdown"><![CDATA[
+# 设计原则
+
+1. **纯文本优先**：画布用 XML，备注用 Markdown；任何编辑器可读，git 可 diff、可合并。
+2. **不侵入仓库**：导入只新增 `docs/` 与附件，不移动、不复制源码。
+3. **引用而非拷贝**：源码面保存仓库相对路径与行区间，跟随工作区内容。
+4. **单一事实源**：画布文件即模型；内存模型必须能原样写回（round-trip）。
+5. **崩溃安全**：原子写入 + 恢复日志；异常不应以丢失笔记收场。
+6. **渐进增强**：首版只做树、面/线、存取与恢复；PDF 锚点、网页、命令按钮在格式中预留。
+7. **原生 GNOME**：GTK4 + Libadwaita，跟随系统主题、缩放与输入法。
+]]></note>
+    </face>
+    <face id="f_tree" type="note" title="工作区与侧栏树" x="80" y="900" width="460" height="360">
+      <note format="markdown"><![CDATA[
+# 工作区与侧栏树
+
+- **工作区 = 一个代码仓库根目录**；打开目录即打开工作区。
+- 侧栏是仓库的**文件树**：懒加载、目录优先、忽略 `.git`、`target`、`build` 等。
+- 以 `.notree.xml` 结尾的文件显示为笔记本，激活即打开画布。
+- 导入仓库时创建笔记目录（默认 `docs/`）；仅当不存在时创建。
+- 树是文件系统的事实，画布是笔记关系的自由图；两者不强行统一。
+- 后续：CMake File API 的目标树、git 状态装饰、按标题过滤。
+
+首版验收：能看清仓库结构；能区分并打开笔记本；能在 `docs/` 新建笔记本。
+]]></note>
+    </face>
+    <face id="f_milestones" type="note" title="首版范围 M1" x="80" y="1300" width="460" height="480">
+      <note format="markdown"><![CDATA[
+# 首版范围 M1
+
+只承诺三件事：
+
+1. **树**：打开仓库、侧栏文件树、发现/新建笔记本、顶栏显示笔记本标题。
+2. **面与线**：画布平移缩放；新增、移动、缩放、删除 note/code/image 面；连接线；区域框；备注面内联编辑。
+3. **可靠存取**：保存、重新打开、自动保存、恢复日志与恢复提示；XML 往返测试。
+
+验收：
+
+- 打开真实仓库 → 新建笔记本 → 放三类面 → 连线 → 保存关闭 → 重开一致。
+- 编辑中 `kill -9` → 重开提示恢复，内容不丢。
+- 手工破坏 XML → 只读报错，原文件不被覆盖。
+
+暂不包含：PDF/网页/命令面、CMake 面板、git 集成、全文检索。
+]]></note>
+    </face>
+    <face id="f_faces" type="note" title="面 Face" x="640" y="120" width="560" height="440">
+      <note format="markdown"><![CDATA[
+# 面 Face
+
+每个面有稳定的 `id`、标题、场景坐标与尺寸；标题是检索键。
+
+- `note`：Markdown 内容，可直接在画布上编辑。
+- `code`：`path` + 起止行，实时读取工作区文件，不复制源码。
+- `image`：引用 `docs/assets/images/` 中的图片。
+- 预留：`pdf`（页码锚点）、`web`（URL + 离线快照）、`command`（白名单命令按钮）。
+
+面是内容的唯一边界：源码不粘贴为文本，图片不内联进 XML，一切大内容都以引用保存。
+
+后续：每个面可以有标签与色彩语义；首版只保留标题。
+]]></note>
+    </face>
+    <face id="f_lines" type="note" title="线 Connector 与区域 Frame" x="640" y="600" width="560" height="360">
+      <note format="markdown"><![CDATA[
+# 线 Connector 与区域 Frame
+
+## 线
+连接两个面，可附带标签；默认锚定面的最近边框点。
+
+- 精确锚点：源码行 `line="47"`、PDF 页 `page="812"`。
+- 首版实现箭头与直线；折线、虚线、颜色、线宽由格式预留。
+- 线表达语义关系，不做布局约束——不要把它变成流程图引擎。
+
+## 区域
+- 画布底层的带标题矩形，用于圈出模块或主题。
+- 区域只是空间标注，不构成层级：归属由位置表达，而非嵌套。
+]]></note>
+    </face>
+    <face id="f_format_overview" type="note" title="容器格式：总览" x="640" y="1000" width="560" height="440">
+      <note format="markdown"><![CDATA[
+# 容器格式：总览
+
+**一个笔记本 = 一个 `*.notree.xml` 文件。**
+
+- 画布是图：面、线、区域都在一个 XML 文档中。
+- Markdown 块本身就是一种面。若用 Markdown 包画布，会出现「容器 → 面 → Markdown」的嵌套与转义歧义，因此容器改用 XML。
+- 与 JSON 相比，XML 的属性/文本分区和人工可读性更适合长期手写与评审；与 SVG 等绘制格式相比，它更贴近编辑器语义（稳定 id、引用、类型）。
+- 文件必须自足且可 diff：不写入时间戳、视口、最近打开位置等会话状态。
+- 附件不内联：统一放在 `docs/assets/`，XML 只保存仓库相对路径。
+
+```
+docs/
+├── notree-architecture.notree.xml
+└── assets/
+    ├── images/
+    ├── pdf/
+    ├── web/
+    └── misc/
+```
+]]></note>
+    </face>
+    <face id="f_bootstrap" type="note" title="自举：这份笔记" x="640" y="1480" width="560" height="300">
+      <note format="markdown"><![CDATA[
+# 自举：这份笔记
+
+`docs/notree-architecture.notree.xml` 是 Notree 格式的第一个真实实例，也是本项目的架构蓝图。
+
+- 本文件只使用已定义的 v1 元素，应当始终通过格式校验。
+- M1 完成后，用 Notree 打开本文件，即可阅读并继续编辑这份架构说明。
+- 源码面随后加入：指向真实 Rust 模块与行区间，让架构笔记与代码互相指路。
+
+格式不是纸面设计——它从第一天起就承载真实内容。
+]]></note>
+    </face>
+    <face id="f_format_schema" type="note" title="容器格式：骨架" x="1240" y="120" width="560" height="600">
+      <note format="markdown"><![CDATA[
+# 容器格式：骨架
+
+```xml
+<notebook version="1" id="nb_x7k2" title="示例">
+  <faces>
+    <face id="f_note1" type="note" title="设计说明"
+          x="80" y="120" width="480" height="300">
+      <note format="markdown">…Markdown 正文（CDATA）…</note>
+    </face>
+    <face id="f_code1" type="code" title="模型入口"
+          x="620" y="120" width="560" height="360">
+      <code path="crates/notree-core/src/lib.rs" start="1" end="80"/>
+    </face>
+    <face id="f_img1" type="image" title="界面草图"
+          x="620" y="520" width="560" height="320">
+      <image path="docs/assets/images/f_img1__sketch.png" fit="contain"/>
+    </face>
+  </faces>
+  <frames>
+    <frame id="fr_1" title="文档模型"
+           x="40" y="80" width="1180" height="820"/>
+  </frames>
+  <connectors>
+    <connector id="c_1" type="arrow">
+      <from face="f_code1"/>
+      <to face="f_note1"/>
+      <label>实现说明</label>
+    </connector>
+  </connectors>
+</notebook>
+```
+
+面的 XML 顺序即绘制顺序（后者在上）；区域永远绘制在面之下。
+]]></note>
+    </face>
+    <face id="f_format_rules" type="note" title="容器格式：规则" x="1240" y="760" width="560" height="540">
+      <note format="markdown"><![CDATA[
+# 容器格式：规则
+
+- **版本**：`version` 是主版本；未知主版本或未知面类型 → 只读占位，禁止保存造成丢数据。
+- **ID**：`[A-Za-z][A-Za-z0-9_-]*`，文件内唯一；不随标题改变，由应用随机生成。
+- **几何**：场景单位 = 100% 缩放下的逻辑像素；x/y 可为负；宽高必须为正。
+- **路径**：一律相对仓库根，使用 `/`；拒绝绝对路径与 `..` 逃逸。
+- **面类型**：`note`、`code`、`image`；预留 `pdf`、`web`、`command`。
+- **源码引用**：`<code path start end>`，行号从 1 开始、闭区间；读取工作区，不复制源码。
+- **文本**：UTF-8；Markdown 原样保存在 CDATA 中，写入器负责在需要时拆分 CDATA 区段。
+- **锚点**：`<from>` / `<to>` 引用面；可选 `line`（源码行）或 `page`（PDF 页）；缺省取面的最近边框点。
+- **附件**：`docs/assets/` 下按类型分目录，文件名以面 id 为前缀，避免冲突。
+- **校验**：id 唯一、引用存在、尺寸为正、类型子元素匹配；资产缺失降级为占位，不阻止打开。
+- **兼容**：新增可选元素/属性不升主版本；未知内容只读，绝不静默丢弃。
+- **应用状态**：视口、窗口布局、最近工作区写入 XDG 配置，不进入笔记本。
+]]></note>
+    </face>
+    <face id="f_persistence" type="note" title="保存、打开与异常恢复" x="1240" y="1340" width="560" height="420">
+      <note format="markdown"><![CDATA[
+# 保存、打开与异常恢复
+
+## 正常路径
+- 每次编辑进入命令栈；撤销/重做在会话内可用。
+- 变更后 2 秒静默自动保存；Ctrl+S 立即保存。
+- 保存 = 序列化 → 回读校验 → 写临时文件 → fsync → 原子重命名；失败保留原文件并报错。
+
+## 异常路径
+- 脏数据每 3 秒写入 XDG 状态目录的恢复日志，附规范路径与内容指纹，不污染仓库。
+- 打开时若恢复日志比磁盘文件新，提示「恢复 / 丢弃」。
+- XML 解析失败进入只读错误页，提供最近良好备份与恢复日志，绝不覆盖无法解析的文件。
+- `Gio.FileMonitor` 监听外部修改：文件干净则重载，有未保存改动则让用户选择。
+- 测试覆盖：截断文件、非法 XML、进程被杀、过期恢复日志。
+]]></note>
+    </face>
+    <face id="f_architecture" type="note" title="应用架构" x="1920" y="120" width="560" height="480">
+      <note format="markdown"><![CDATA[
+# 应用架构
+
+```
+notree/
+├── crates/notree-core   # 无 GTK：模型、XML、校验、命令、恢复、路径
+└── crates/notree-app    # GTK4 + Libadwaita：窗口、侧栏、画布、编辑器
+```
+
+- 二进制 `notree`；应用 ID `io.github.yunqinglt.Notree`。
+- 依赖：gtk4 0.11、libadwaita 0.9、sourceview5 0.11、quick-xml 0.42、pulldown-cmark 0.13；PDF 阶段用 poppler-rs 0.26。
+- `notree-core` 不依赖 GTK，可在测试与未来 CLI 中复用；`notree-app` 只做呈现与交互。
+- 错误分层：core 返回可恢复错误；UI 负责提示，不以 panic 结束。
+- 状态：单一 `Workspace` / `Notebook` 可变模型 + 命令栈；UI 订阅变更并重绘。
+- 首版 UI 直接用 Rust 构建；Blueprint 留作后续可选，不阻塞。
+]]></note>
+    </face>
+    <face id="f_canvas" type="note" title="画布引擎" x="1920" y="640" width="560" height="560">
+      <note format="markdown"><![CDATA[
+# 画布引擎
+
+## 选型：自绘
+一个 `Canvas` 作为 GTK 子类，用 `GtkSnapshot` 绘制场景；不把每个面做成真实控件。
+
+- 否决「GtkFixed + 每面一个控件」：无限画布的缩放与命中测试会被控件布局绑死，面多时开销大。
+- 否决 Web 画布：原生集成、分发与输入法代价过高。
+- 自绘的代价是编辑与无障碍：用**单实例叠加编辑器**补偿——双击备注面时，才在屏幕坐标上覆盖一个 GtkSourceView。
+
+## 坐标与绘制
+- 场景坐标 = 100% 缩放下的逻辑像素；视口（平移、缩放）是应用状态，不写进笔记本。
+- 层级：网格 → 区域 → 连线 → 面 → 选择手柄；面在 XML 中的顺序即层序。
+- 仅绘制可见面；缓存 Pango 布局与图片/PDF 纹理。M1 目标：500 个面仍流畅。
+- 文字与线宽随缩放矢量绘制，放大 400% 不模糊。
+- 命中测试：指针坐标逆变换到场景坐标，按面矩形与连线路径判定。
+
+## 交互（M1）
+- 平移：滚轮、触摸板、空格拖拽；缩放：Ctrl+滚轮与 +/−。
+- 工具：选择、平移、备注面、源码面、图片面、连线、区域。
+- 移动、缩放、文本编辑、增删面线均进入撤销/重做栈。
+
+## 已知风险
+- 自绘控件的无障碍能力弱于原生控件：首版以叠加编辑器、键盘操作保底，后续补可访问名称与角色。
+- Markdown 渲染只覆盖受控子集；超集内容后续迭代，不阻塞存取。
+]]></note>
+    </face>
+    <face id="f_open" type="note" title="待定事项" x="1920" y="1240" width="560" height="360">
+      <note format="markdown"><![CDATA[
+# 待定事项
+
+- **许可证**：倾向 GPL-3.0-or-later（与 GNOME、Poppler 生态相容），待确认。
+- **Markdown 子集**：M1 覆盖标题、强调、列表、代码块、链接；表格与内嵌图片后置。
+- **自动保存默认值**：2 秒防抖是否合适；是否允许关闭仓库内自动写盘。
+- **自定义笔记目录**：发现规则支持任意位置的 `.notree.xml`，新建默认 `docs/`，UX 待验证。
+- **多工作区 / 多窗口**：M1 单实例、单工作区。
+- **无障碍深度**：自绘画布是短板；M1 以叠加编辑器和键盘操作保底。
+]]></note>
+    </face>
+  </faces>
+  <frames>
+    <frame id="fr_goals" title="目标、原则与路线" x="40" y="80" width="520" height="1740"/>
+    <frame id="fr_format" title="笔记本模型、格式与存取" x="600" y="80" width="1240" height="1740"/>
+    <frame id="fr_app" title="应用实现与未决" x="1880" y="80" width="640" height="1560"/>
+  </frames>
+  <connectors>
+    <connector id="c_vision_principles" type="arrow">
+      <from face="f_vision"/>
+      <to face="f_principles"/>
+      <label>推导</label>
+    </connector>
+    <connector id="c_principles_format" type="arrow">
+      <from face="f_principles"/>
+      <to face="f_format_overview"/>
+      <label>约束</label>
+    </connector>
+    <connector id="c_faces_format" type="arrow">
+      <from face="f_faces"/>
+      <to face="f_format_overview"/>
+      <label>序列化</label>
+    </connector>
+    <connector id="c_lines_rules" type="arrow">
+      <from face="f_lines"/>
+      <to face="f_format_rules"/>
+      <label>锚点规则</label>
+    </connector>
+    <connector id="c_faces_canvas" type="arrow">
+      <from face="f_faces"/>
+      <to face="f_canvas"/>
+      <label>渲染 / 命中</label>
+    </connector>
+    <connector id="c_schema_persistence" type="arrow">
+      <from face="f_format_schema"/>
+      <to face="f_persistence"/>
+      <label>读写</label>
+    </connector>
+    <connector id="c_tree_architecture" type="arrow">
+      <from face="f_tree"/>
+      <to face="f_architecture"/>
+      <label>工作区入口</label>
+    </connector>
+    <connector id="c_bootstrap_format" type="arrow">
+      <from face="f_bootstrap"/>
+      <to face="f_format_overview"/>
+      <label>自举实例</label>
+    </connector>
+    <connector id="c_canvas_milestones" type="arrow">
+      <from face="f_canvas"/>
+      <to face="f_milestones"/>
+      <label>首版交付</label>
+    </connector>
+  </connectors>
+</notebook>
