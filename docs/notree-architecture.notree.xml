@@ -123,8 +123,8 @@ docs/
 `docs/notree-architecture.notree.xml` 是 Notree 格式的第一个真实实例，也是本项目的架构蓝图。
 
 - 本文件只使用已定义的 v1 元素，应当始终通过格式校验。
-- M1 完成后，用 Notree 打开本文件，即可阅读并继续编辑这份架构说明。
-- 源码面随后加入：指向真实 Rust 模块与行区间，让架构笔记与代码互相指路。
+- 骨架已经可以打开它：自绘画布、面/线、缩放与保存。
+- 画布底部的源码面已指向真实 Rust 模块与行区间，架构笔记与代码开始互相指路。
 
 格式不是纸面设计——它从第一天起就承载真实内容。
 ]]></note>
@@ -212,7 +212,7 @@ notree/
 ```
 
 - 二进制 `notree`；应用 ID `io.github.yunqinglt.Notree`。
-- 依赖：gtk4 0.11、libadwaita 0.9、sourceview5 0.11、quick-xml 0.42、pulldown-cmark 0.13；PDF 阶段用 poppler-rs 0.26。
+- 依赖：gtk4 0.11、libadwaita 0.9、roxmltree 0.21（只读解析）+ 手写稳定写出器、pulldown-cmark 0.13；sourceview5 与 poppler-rs 在编辑器 / PDF 阶段接入。
 - `notree-core` 不依赖 GTK，可在测试与未来 CLI 中复用；`notree-app` 只做呈现与交互。
 - 错误分层：core 返回可恢复错误；UI 负责提示，不以 panic 结束。
 - 状态：单一 `Workspace` / `Notebook` 可变模型 + 命令栈；UI 订阅变更并重绘。
@@ -259,11 +259,21 @@ notree/
 - **无障碍深度**：自绘画布是短板；M1 以叠加编辑器和键盘操作保底。
 ]]></note>
     </face>
+    <face id="f_src_model" type="code" title="核心模型（源码面）" x="80" y="1900" width="760" height="440">
+      <code path="crates/notree-core/src/model.rs" start="1" end="80"/>
+    </face>
+    <face id="f_src_xml" type="code" title="格式读写（源码面）" x="880" y="1900" width="760" height="440">
+      <code path="crates/notree-core/src/xml.rs" start="1" end="80"/>
+    </face>
+    <face id="f_src_canvas" type="code" title="画布引擎（源码面）" x="1680" y="1900" width="760" height="440">
+      <code path="crates/notree-app/src/canvas.rs" start="1" end="80"/>
+    </face>
   </faces>
   <frames>
     <frame id="fr_goals" title="目标、原则与路线" x="40" y="80" width="520" height="1740"/>
     <frame id="fr_format" title="笔记本模型、格式与存取" x="600" y="80" width="1240" height="1740"/>
     <frame id="fr_app" title="应用实现与未决" x="1880" y="80" width="640" height="1560"/>
+    <frame id="fr_source" title="源码锚点：实现验证格式" x="40" y="1860" width="2480" height="540"/>
   </frames>
   <connectors>
     <connector id="c_vision_principles" type="arrow">
@@ -291,25 +301,30 @@ notree/
       <to face="f_canvas"/>
       <label>渲染 / 命中</label>
     </connector>
-    <connector id="c_schema_persistence" type="arrow">
-      <from face="f_format_schema"/>
+    <connector id="c_format_rules_persistence" type="arrow">
+      <from face="f_format_rules"/>
       <to face="f_persistence"/>
-      <label>读写</label>
-    </connector>
-    <connector id="c_tree_architecture" type="arrow">
-      <from face="f_tree"/>
-      <to face="f_architecture"/>
-      <label>工作区入口</label>
+      <label>校验</label>
     </connector>
     <connector id="c_bootstrap_format" type="arrow">
       <from face="f_bootstrap"/>
       <to face="f_format_overview"/>
       <label>自举实例</label>
     </connector>
-    <connector id="c_canvas_milestones" type="arrow">
-      <from face="f_canvas"/>
-      <to face="f_milestones"/>
-      <label>首版交付</label>
+    <connector id="c_architecture_canvas" type="arrow">
+      <from face="f_architecture"/>
+      <to face="f_canvas"/>
+      <label>包含</label>
+    </connector>
+    <connector id="c_src_model_xml" type="arrow">
+      <from face="f_src_model"/>
+      <to face="f_src_xml"/>
+      <label>序列化</label>
+    </connector>
+    <connector id="c_src_xml_canvas" type="arrow">
+      <from face="f_src_xml"/>
+      <to face="f_src_canvas"/>
+      <label>应用读取</label>
     </connector>
   </connectors>
 </notebook>

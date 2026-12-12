@@ -1,0 +1,17 @@
+mod app;
+mod canvas;
+mod markdown;
+mod sidebar;
+
+use std::path::PathBuf;
+
+fn main() -> gtk::glib::ExitCode {
+    let workspace = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("NOTREE_WORKSPACE").map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    app::run(workspace)
+}

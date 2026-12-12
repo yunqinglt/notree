@@ -1,0 +1,345 @@
+use std::collections::HashSet;
+
+use crate::error::{Error, Result};
+use crate::paths;
+
+/// 当前支持的笔记本格式主版本。
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// 场景坐标中的轴对齐矩形，单位为 100% 缩放下的逻辑像素。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(&self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f64 {
+        self.y + self.height
+    }
+
+    pub fn center(&self) -> Point {
+        Point::new(self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    pub fn contains(&self, point: Point) -> bool {
+        point.x >= self.x
+            && point.x <= self.right()
+            && point.y >= self.y
+            && point.y <= self.bottom()
+    }
+
+    pub fn union(&self, other: &Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Rect::new(x, y, right - x, bottom - y)
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notebook {
+    pub version: u32,
+    pub id: String,
+    pub title: String,
+    /// 面的顺序即绘制顺序（后者在上）。
+    pub faces: Vec<Face>,
+    pub frames: Vec<Frame>,
+    pub connectors: Vec<Connector>,
+}
+
+impl Notebook {
+    pub fn face(&self, id: &str) -> Option<&Face> {
+        self.faces.iter().find(|face| face.id == id)
+    }
+
+    pub fn face_mut(&mut self, id: &str) -> Option<&mut Face> {
+        self.faces.iter_mut().find(|face| face.id == id)
+    }
+
+    pub fn scene_bounds(&self) -> Option<Rect> {
+        let mut rects = self
+            .frames
+            .iter()
+            .map(|frame| frame.rect)
+            .chain(self.faces.iter().map(|face| face.rect));
+        let first = rects.next()?;
+        Some(rects.fold(first, |acc, rect| acc.union(&rect)))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.version != FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion(self.version));
+        }
+        if !is_valid_id(&self.id) {
+            return Err(Error::Invalid(format!("笔记本 id 非法：{}", self.id)));
+        }
+        if self.title.trim().is_empty() {
+            return Err(Error::Invalid(format!("笔记本 {} 缺少标题", self.id)));
+        }
+
+        let mut seen: HashSet<&str> = HashSet::new();
+
+        for face in &self.faces {
+            if !is_valid_id(&face.id) {
+                return Err(Error::Invalid(format!("面的 id 非法：{}", face.id)));
+            }
+            if !seen.insert(face.id.as_str()) {
+                return Err(Error::Invalid(format!("重复的 id：{}", face.id)));
+            }
+            if face.title.trim().is_empty() {
+                return Err(Error::Invalid(format!("面 {} 缺少标题", face.id)));
+            }
+            validate_rect("面", &face.id, face.rect)?;
+
+            match &face.kind {
+                FaceKind::Note { .. } => {}
+                FaceKind::Code {
+                    path,
+                    start,
+                    end,
+                    revision: _,
+                } => {
+                    paths::validate_repo_path(path)?;
+                    match (start, end) {
+                        (Some(start), Some(end)) if *start >= 1 && end >= start => {}
+                        (Some(start), None) if *start >= 1 => {}
+                        (None, None) => {}
+                        (None, Some(_)) => {
+                            return Err(Error::Invalid(format!(
+                                "面 {} 有 end 却没有 start",
+                                face.id
+                            )));
+                        }
+                        _ => {
+                            return Err(Error::Invalid(format!(
+                                "面 {} 的行区间非法：{}..{}",
+                                face.id,
+                                start.unwrap_or(0),
+                                end.unwrap_or(0)
+                            )));
+                        }
+                    }
+                }
+                FaceKind::Image { path, .. } => {
+                    paths::validate_repo_path(path)?;
+                }
+            }
+        }
+
+        for frame in &self.frames {
+            if !is_valid_id(&frame.id) {
+                return Err(Error::Invalid(format!("区域的 id 非法：{}", frame.id)));
+            }
+            if !seen.insert(frame.id.as_str()) {
+                return Err(Error::Invalid(format!("重复的 id：{}", frame.id)));
+            }
+            if frame.title.trim().is_empty() {
+                return Err(Error::Invalid(format!("区域 {} 缺少标题", frame.id)));
+            }
+            validate_rect("区域", &frame.id, frame.rect)?;
+        }
+
+        for connector in &self.connectors {
+            if !is_valid_id(&connector.id) {
+                return Err(Error::Invalid(format!("连线的 id 非法：{}", connector.id)));
+            }
+            if !seen.insert(connector.id.as_str()) {
+                return Err(Error::Invalid(format!("重复的 id：{}", connector.id)));
+            }
+            for (label, endpoint) in [("起点", &connector.from), ("终点", &connector.to)] {
+                if self.face(&endpoint.face).is_none() {
+                    return Err(Error::Invalid(format!(
+                        "连线 {} 的{label}引用了不存在的面：{}",
+                        connector.id, endpoint.face
+                    )));
+                }
+                if let Some(anchor) = endpoint.anchor {
+                    match anchor {
+                        Anchor::Line(0) => {
+                            return Err(Error::Invalid(format!(
+                                "连线 {} 的源码行锚点必须从 1 开始",
+                                connector.id
+                            )));
+                        }
+                        Anchor::Page(0) => {
+                            return Err(Error::Invalid(format!(
+                                "连线 {} 的 PDF 页锚点必须从 1 开始",
+                                connector.id
+                            )));
+                        }
+                        Anchor::Line(_) | Anchor::Page(_) => {}
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_rect(kind: &str, id: &str, rect: Rect) -> Result<()> {
+    if !rect.is_finite() {
+        return Err(Error::Invalid(format!("{kind} {id} 的坐标不是有限数值")));
+    }
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return Err(Error::Invalid(format!("{kind} {id} 的宽高必须为正")));
+    }
+    Ok(())
+}
+
+pub fn is_valid_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    pub id: String,
+    pub title: String,
+    pub rect: Rect,
+    pub kind: FaceKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FaceKind {
+    Note {
+        markdown: String,
+    },
+    Code {
+        /// 仓库根相对路径，使用 `/` 分隔。
+        path: String,
+        start: Option<u32>,
+        end: Option<u32>,
+        revision: Option<String>,
+    },
+    Image {
+        path: String,
+        fit: ImageFit,
+    },
+}
+
+impl FaceKind {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            FaceKind::Note { .. } => "note",
+            FaceKind::Code { .. } => "code",
+            FaceKind::Image { .. } => "image",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFit {
+    #[default]
+    Contain,
+    Cover,
+    Actual,
+}
+
+impl ImageFit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImageFit::Contain => "contain",
+            ImageFit::Cover => "cover",
+            ImageFit::Actual => "actual",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "contain" => Ok(ImageFit::Contain),
+            "cover" => Ok(ImageFit::Cover),
+            "actual" => Ok(ImageFit::Actual),
+            other => Err(Error::Invalid(format!("未知的图片适配方式：{other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub id: String,
+    pub title: String,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Connector {
+    pub id: String,
+    pub kind: ConnectorKind,
+    pub from: Endpoint,
+    pub to: Endpoint,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectorKind {
+    #[default]
+    Arrow,
+    Line,
+}
+
+impl ConnectorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnectorKind::Arrow => "arrow",
+            ConnectorKind::Line => "line",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "arrow" => Ok(ConnectorKind::Arrow),
+            "line" => Ok(ConnectorKind::Line),
+            other => Err(Error::Invalid(format!("未知的连线类型：{other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Endpoint {
+    pub face: String,
+    pub anchor: Option<Anchor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    Line(u32),
+    Page(u32),
+}
