@@ -3,6 +3,7 @@
 //! 本 crate 不依赖 GTK，可在测试、CLI 与桌面应用中复用。
 
 pub mod error;
+pub mod git;
 pub mod model;
 pub mod paths;
 pub mod recovery;

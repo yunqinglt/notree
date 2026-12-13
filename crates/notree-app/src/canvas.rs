@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -13,6 +14,10 @@ use notree_core::{ConnectorKind, Face, FaceKind, ImageFit, Notebook, Point, Rect
 
 use crate::markdown;
 
+type SelectionHandler = Rc<dyn Fn(Option<Face>)>;
+type DirtyHandler = Rc<dyn Fn(bool)>;
+type ActivateHandler = Rc<dyn Fn(Face)>;
+
 pub(crate) struct DragState {
     mode: DragMode,
 }
@@ -20,6 +25,7 @@ pub(crate) struct DragState {
 pub(crate) enum DragMode {
     Pan { start_pan: (f64, f64) },
     MoveFace { id: String, origin: Rect },
+    ResizeFace { id: String, origin: Rect },
 }
 
 mod imp {
@@ -39,6 +45,12 @@ mod imp {
         pub(crate) dirty: Cell<bool>,
         pub(crate) textures: RefCell<HashMap<String, gdk::Texture>>,
         pub(crate) code_cache: RefCell<HashMap<String, String>>,
+        pub(crate) selection_changed: RefCell<Option<SelectionHandler>>,
+        pub(crate) dirty_changed: RefCell<Option<DirtyHandler>>,
+        pub(crate) face_activated: RefCell<Option<ActivateHandler>>,
+        pub(crate) space_pressed: Cell<bool>,
+        pub(crate) undo_stack: RefCell<Vec<Notebook>>,
+        pub(crate) redo_stack: RefCell<Vec<Notebook>>,
     }
 
     #[glib::object_subclass]
@@ -65,6 +77,30 @@ mod imp {
     }
 
     impl NotreeCanvas {
+        pub(crate) fn selected_face(&self) -> Option<Face> {
+            let selected = self.selected.borrow();
+            let notebook = self.notebook.borrow();
+            match (selected.as_ref(), notebook.as_ref()) {
+                (Some(id), Some(notebook)) => notebook.face(id).cloned(),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn notify_selection(&self) {
+            let face = self.selected_face();
+            if let Some(handler) = self.selection_changed.borrow().clone() {
+                handler(face);
+            }
+        }
+
+        pub(crate) fn mark_dirty(&self) {
+            if !self.dirty.replace(true)
+                && let Some(handler) = self.dirty_changed.borrow().clone()
+            {
+                handler(true);
+            }
+        }
+
         fn snapshot_scene(&self, snapshot: &gtk::Snapshot) {
             let width = self.obj().width() as f64;
             let height = self.obj().height() as f64;
@@ -111,25 +147,20 @@ mod imp {
                 notebook,
                 &context,
                 &palette,
-                zoom,
                 visible,
                 &cairo_bounds,
             );
-            draw_connectors(
-                snapshot,
-                notebook,
-                &context,
-                &palette,
-                zoom,
-                visible,
-                &cairo_bounds,
-            );
-            self.draw_faces(snapshot, notebook, &context, &palette, zoom, visible);
+            draw_connectors(snapshot, notebook, &context, &palette, &cairo_bounds);
+            self.draw_faces(snapshot, notebook, &context, &palette, visible);
+
+            if let Some(face) = self.selected_face() {
+                draw_resize_handle(snapshot, face.rect, zoom, &palette);
+            }
 
             snapshot.restore();
 
             let status = format!(
-                "{}{} 个面 · 缩放 {:.0}% · 拖动平移 / 移动面 · Ctrl+滚轮缩放 · Ctrl+S 保存",
+                "{}{} 个面 · {:.0}% · 拖动标题栏移动 · 双击编辑 · 空格/中键平移 · Ctrl+Z 撤销 · Ctrl+S 保存",
                 if self.dirty.get() {
                     "未保存 · "
                 } else {
@@ -147,7 +178,6 @@ mod imp {
             notebook: &Notebook,
             context: &pango::Context,
             palette: &Palette,
-            zoom: f64,
             visible: Rect,
         ) {
             let selected = self.selected.borrow();
@@ -159,10 +189,10 @@ mod imp {
 
                 {
                     let cr = snapshot.append_cairo(&rect_to_graphene(face.rect));
-                    rounded_rect(&cr, face.rect, 10.0 / zoom);
+                    rounded_rect(&cr, face.rect, 12.0);
                     set_color(&cr, &palette.card);
                     let _ = cr.fill_preserve();
-                    cr.set_line_width((if is_selected { 2.2 } else { 1.0 }) / zoom);
+                    cr.set_line_width(if is_selected { 3.0 } else { 1.4 });
                     set_color(
                         &cr,
                         if is_selected {
@@ -176,10 +206,12 @@ mod imp {
                     let separator_y = face.rect.y + 52.0;
                     cr.move_to(face.rect.x + 16.0, separator_y);
                     cr.line_to(face.rect.right() - 16.0, separator_y);
-                    cr.set_line_width(1.0 / zoom);
+                    cr.set_line_width(1.4);
                     set_color(&cr, &palette.separator);
                     let _ = cr.stroke();
                 }
+
+                snapshot.push_clip(&rect_to_graphene(face.rect));
 
                 let type_text = type_label(face);
                 let type_layout = markdown::one_line_layout(
@@ -217,6 +249,7 @@ mod imp {
                 let body_width = face.rect.width - 32.0;
                 let body_height = face.rect.height - 76.0;
                 if body_width <= 1.0 || body_height <= 1.0 {
+                    snapshot.pop();
                     continue;
                 }
 
@@ -252,6 +285,8 @@ mod imp {
                         );
                     }
                 }
+
+                snapshot.pop();
             }
         }
 
@@ -412,6 +447,10 @@ impl NotreeCanvas {
         imp.code_cache.borrow_mut().clear();
         imp.dirty.set(false);
         imp.needs_fit.set(true);
+        imp.notify_selection();
+        if let Some(handler) = imp.dirty_changed.borrow().clone() {
+            handler(false);
+        }
         self.queue_draw();
     }
 
@@ -423,8 +462,144 @@ impl NotreeCanvas {
         self.imp().dirty.get()
     }
 
+    pub fn selected_face(&self) -> Option<Face> {
+        self.imp().selected_face()
+    }
+
+    pub fn set_selection_changed_handler(&self, handler: impl Fn(Option<Face>) + 'static) {
+        let handler: Rc<dyn Fn(Option<Face>)> = Rc::new(handler);
+        handler(self.imp().selected_face());
+        *self.imp().selection_changed.borrow_mut() = Some(handler);
+    }
+
+    pub fn set_dirty_changed_handler(&self, handler: impl Fn(bool) + 'static) {
+        let handler: Rc<dyn Fn(bool)> = Rc::new(handler);
+        handler(self.imp().dirty.get());
+        *self.imp().dirty_changed.borrow_mut() = Some(handler);
+    }
+
+    pub fn set_face_activated_handler(&self, handler: impl Fn(Face) + 'static) {
+        *self.imp().face_activated.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    /// 在当前状态进入一次可撤销的编辑操作前调用。
+    pub fn push_undo_checkpoint(&self) {
+        let imp = self.imp();
+        let Some(notebook) = imp.notebook.borrow().clone() else {
+            return;
+        };
+
+        let mut undo = imp.undo_stack.borrow_mut();
+        undo.push(notebook);
+        if undo.len() > 60 {
+            undo.remove(0);
+        }
+        imp.redo_stack.borrow_mut().clear();
+    }
+
+    pub fn undo(&self) -> bool {
+        self.restore_history(true)
+    }
+
+    pub fn redo(&self) -> bool {
+        self.restore_history(false)
+    }
+
+    fn restore_history(&self, from_undo: bool) -> bool {
+        let imp = self.imp();
+        let snapshot = if from_undo {
+            imp.undo_stack.borrow_mut().pop()
+        } else {
+            imp.redo_stack.borrow_mut().pop()
+        };
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+
+        if let Some(current) = imp.notebook.borrow().clone() {
+            if from_undo {
+                imp.redo_stack.borrow_mut().push(current);
+            } else {
+                imp.undo_stack.borrow_mut().push(current);
+            }
+        }
+
+        *imp.notebook.borrow_mut() = Some(snapshot);
+        *imp.selected.borrow_mut() = None;
+        *imp.drag.borrow_mut() = None;
+        imp.textures.borrow_mut().clear();
+        imp.code_cache.borrow_mut().clear();
+        imp.mark_dirty();
+        imp.notify_selection();
+        self.queue_draw();
+        true
+    }
+
     pub fn mark_clean(&self) {
-        self.imp().dirty.set(false);
+        let imp = self.imp();
+        if imp.dirty.replace(false)
+            && let Some(handler) = imp.dirty_changed.borrow().clone()
+        {
+            handler(false);
+        }
+        self.queue_draw();
+    }
+
+    /// 从检查器写回一个面的标题；备注面还可以写回 Markdown 正文。
+    pub fn update_face(&self, face_id: &str, title: &str, markdown: Option<&str>) -> bool {
+        let imp = self.imp();
+        let mut changed = false;
+
+        if let Some(notebook) = imp.notebook.borrow_mut().as_mut()
+            && let Some(face) = notebook.face_mut(face_id)
+        {
+            let title = title.trim();
+            if !title.is_empty() && face.title != title {
+                face.title = title.to_string();
+                changed = true;
+            }
+
+            if let (FaceKind::Note { markdown: body }, Some(markdown)) = (&mut face.kind, markdown)
+                && body != markdown
+            {
+                *body = markdown.to_string();
+                changed = true;
+            }
+        }
+
+        if changed {
+            imp.mark_dirty();
+            self.queue_draw();
+        }
+        changed
+    }
+
+    /// 把选中的面居中显示，并在需要时拉到可读的缩放级别。
+    pub fn focus_face(&self, face_id: &str) {
+        let face = {
+            let notebook = self.imp().notebook.borrow();
+            notebook
+                .as_ref()
+                .and_then(|notebook| notebook.face(face_id).cloned())
+        };
+        let Some(face) = face else {
+            return;
+        };
+
+        let width = self.width() as f64;
+        let height = self.height() as f64;
+        if width < 1.0 || height < 1.0 {
+            return;
+        }
+
+        let imp = self.imp();
+        let zoom = imp.zoom.get().max(0.9).clamp(0.06, 2.0);
+        let center = face.rect.center();
+        imp.zoom.set(zoom);
+        imp.pan_x.set(width / 2.0 - center.x * zoom);
+        imp.pan_y.set(height / 2.0 - center.y * zoom);
+
+        self.set_selected(Some(face.id.clone()));
         self.queue_draw();
     }
 
@@ -463,8 +638,8 @@ impl NotreeCanvas {
         let click = gtk::GestureClick::new();
         click.set_button(1);
         let this = self.clone();
-        click.connect_pressed(move |_, _presses, x, y| {
-            this.select_at(x, y);
+        click.connect_pressed(move |_, presses, x, y| {
+            this.handle_click(presses, x, y);
         });
         self.add_controller(click);
 
@@ -480,10 +655,51 @@ impl NotreeCanvas {
         drag.connect_drag_end(move |_, _offset_x, _offset_y| this.end_drag());
         self.add_controller(drag);
 
+        let middle_drag = gtk::GestureDrag::new();
+        middle_drag.set_button(2);
+        let this = self.clone();
+        middle_drag.connect_drag_begin(move |_, _x, _y| this.begin_pan_drag());
+        let this = self.clone();
+        middle_drag.connect_drag_update(move |_, offset_x, offset_y| {
+            this.update_drag(offset_x, offset_y);
+        });
+        let this = self.clone();
+        middle_drag.connect_drag_end(move |_, _offset_x, _offset_y| this.end_drag());
+        self.add_controller(middle_drag);
+
+        let key_controller = gtk::EventControllerKey::new();
+        let this = self.clone();
+        key_controller.connect_key_pressed(move |_, key, _keycode, _state| {
+            if key == gdk::Key::space {
+                this.imp().space_pressed.set(true);
+                this.set_cursor_from_name(Some("grab"));
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        let this = self.clone();
+        key_controller.connect_key_released(move |_, key, _keycode, _state| {
+            if key == gdk::Key::space {
+                this.imp().space_pressed.set(false);
+                let (x, y) = this.imp().pointer.get();
+                this.update_cursor(x, y);
+            }
+        });
+        self.add_controller(key_controller);
+
+        let focus = gtk::EventControllerFocus::new();
+        let this = self.clone();
+        focus.connect_leave(move |_| {
+            this.imp().space_pressed.set(false);
+        });
+        self.add_controller(focus);
+
         let motion = gtk::EventControllerMotion::new();
         let this = self.clone();
         motion.connect_motion(move |_, x, y| {
             this.imp().pointer.set((x, y));
+            this.update_cursor(x, y);
         });
         self.add_controller(motion);
 
@@ -516,43 +732,123 @@ impl NotreeCanvas {
         self.add_controller(scroll);
     }
 
-    fn select_at(&self, x: f64, y: f64) {
-        let point = self.to_scene(x, y);
-        let hit = self.face_at(point);
-        *self.imp().selected.borrow_mut() = hit;
-        self.queue_draw();
+    fn set_selected(&self, id: Option<String>) {
+        let imp = self.imp();
+        let changed = {
+            let current = imp.selected.borrow();
+            current.as_deref() != id.as_deref()
+        };
+        if changed {
+            *imp.selected.borrow_mut() = id;
+            imp.notify_selection();
+            self.queue_draw();
+        }
     }
 
-    fn begin_drag(&self, x: f64, y: f64) {
+    fn handle_click(&self, presses: i32, x: f64, y: f64) {
+        self.grab_focus();
+        if self.imp().space_pressed.get() {
+            return;
+        }
+
         let point = self.to_scene(x, y);
         let hit = self.face_at(point);
-        let imp = self.imp();
+        self.set_selected(hit.clone());
 
-        if let Some(id) = hit {
-            let origin = imp
+        if presses == 2
+            && let Some(id) = hit
+            && let Some(face) = self
+                .imp()
                 .notebook
                 .borrow()
                 .as_ref()
                 .and_then(|notebook| notebook.face(&id))
-                .map(|face| face.rect);
-
-            if let Some(origin) = origin {
-                *imp.selected.borrow_mut() = Some(id.clone());
-                *imp.drag.borrow_mut() = Some(DragState {
-                    mode: DragMode::MoveFace { id, origin },
-                });
-                self.queue_draw();
-                return;
-            }
+                .cloned()
+            && let Some(handler) = self.imp().face_activated.borrow().clone()
+        {
+            handler(face);
         }
+    }
 
-        *imp.selected.borrow_mut() = None;
+    fn begin_pan_drag(&self) {
+        let imp = self.imp();
         *imp.drag.borrow_mut() = Some(DragState {
             mode: DragMode::Pan {
                 start_pan: (imp.pan_x.get(), imp.pan_y.get()),
             },
         });
+    }
+
+    fn begin_drag(&self, x: f64, y: f64) {
+        self.grab_focus();
+
+        if self.imp().space_pressed.get() {
+            self.begin_pan_drag();
+            return;
+        }
+
+        let point = self.to_scene(x, y);
+        let imp = self.imp();
+
+        if let Some((id, origin)) = self.resize_handle_at(point) {
+            self.push_undo_checkpoint();
+            self.set_selected(Some(id.clone()));
+            *imp.drag.borrow_mut() = Some(DragState {
+                mode: DragMode::ResizeFace { id, origin },
+            });
+            self.queue_draw();
+            return;
+        }
+
+        let hit = self.face_at(point);
+        if let Some(id) = hit {
+            let face = imp
+                .notebook
+                .borrow()
+                .as_ref()
+                .and_then(|notebook| notebook.face(&id))
+                .cloned();
+
+            if let Some(face) = face {
+                // 只有标题栏是“移动面”的抓取区；拖动正文按平移处理，
+                // 避免浏览画布时意外改变布局。
+                if point.y <= face.rect.y + 52.0 {
+                    let origin = face.rect;
+                    self.push_undo_checkpoint();
+                    self.set_selected(Some(id.clone()));
+                    *imp.drag.borrow_mut() = Some(DragState {
+                        mode: DragMode::MoveFace { id, origin },
+                    });
+                    self.queue_draw();
+                    return;
+                }
+
+                self.set_selected(Some(id));
+                self.begin_pan_drag();
+                self.queue_draw();
+                return;
+            }
+        }
+
+        self.set_selected(None);
+        self.begin_pan_drag();
         self.queue_draw();
+    }
+
+    fn resize_handle_at(&self, point: Point) -> Option<(String, Rect)> {
+        let imp = self.imp();
+        let zoom = imp.zoom.get().max(0.0001);
+        let selected = imp.selected.borrow().clone()?;
+        let notebook = imp.notebook.borrow();
+        let face = notebook.as_ref()?.face(&selected)?;
+        let rect = face.rect;
+        let tolerance = 16.0 / zoom;
+
+        let near = point.x >= rect.right() - tolerance
+            && point.x <= rect.right() + tolerance
+            && point.y >= rect.bottom() - tolerance
+            && point.y <= rect.bottom() + tolerance;
+        near.then(|| (face.id.clone(), rect))
     }
 
     fn update_drag(&self, offset_x: f64, offset_y: f64) {
@@ -574,7 +870,17 @@ impl NotreeCanvas {
                 {
                     face.rect.x = origin.x + offset_x / zoom;
                     face.rect.y = origin.y + offset_y / zoom;
-                    imp.dirty.set(true);
+                    imp.mark_dirty();
+                }
+            }
+            DragMode::ResizeFace { id, origin } => {
+                let zoom = imp.zoom.get().max(0.0001);
+                if let Some(notebook) = imp.notebook.borrow_mut().as_mut()
+                    && let Some(face) = notebook.face_mut(id)
+                {
+                    face.rect.width = (origin.width + offset_x / zoom).max(180.0);
+                    face.rect.height = (origin.height + offset_y / zoom).max(120.0);
+                    imp.mark_dirty();
                 }
             }
         }
@@ -610,6 +916,33 @@ impl NotreeCanvas {
         imp.pan_x.set(screen_x - scene_x * new_zoom);
         imp.pan_y.set(screen_y - scene_y * new_zoom);
         self.queue_draw();
+    }
+
+    fn update_cursor(&self, x: f64, y: f64) {
+        if self.imp().space_pressed.get() {
+            self.set_cursor_from_name(Some("grab"));
+            return;
+        }
+
+        let point = self.to_scene(x, y);
+        if self.resize_handle_at(point).is_some() {
+            self.set_cursor_from_name(Some("nwse-resize"));
+            return;
+        }
+
+        if let Some(id) = self.face_at(point) {
+            let in_header = self
+                .imp()
+                .notebook
+                .borrow()
+                .as_ref()
+                .and_then(|notebook| notebook.face(&id))
+                .map(|face| point.y <= face.rect.y + 52.0)
+                .unwrap_or(false);
+            self.set_cursor_from_name(Some(if in_header { "grab" } else { "default" }));
+        } else {
+            self.set_cursor_from_name(Some("grab"));
+        }
     }
 
     fn to_scene(&self, x: f64, y: f64) -> Point {
@@ -765,7 +1098,6 @@ fn draw_frames(
     notebook: &Notebook,
     context: &pango::Context,
     palette: &Palette,
-    zoom: f64,
     visible: Rect,
     cairo_bounds: &graphene::Rect,
 ) {
@@ -776,12 +1108,12 @@ fn draw_frames(
                 continue;
             }
             let _ = cr.save();
-            rounded_rect(&cr, frame.rect, 12.0 / zoom);
+            rounded_rect(&cr, frame.rect, 14.0);
             set_color(&cr, &palette.frame_fill);
             let _ = cr.fill_preserve();
             set_color(&cr, &palette.frame_border);
-            cr.set_line_width(1.0 / zoom);
-            cr.set_dash(&[6.0 / zoom, 4.0 / zoom], 0.0);
+            cr.set_line_width(1.5);
+            cr.set_dash(&[8.0, 5.0], 0.0);
             let _ = cr.stroke();
             let _ = cr.restore();
         }
@@ -808,8 +1140,6 @@ fn draw_connectors(
     notebook: &Notebook,
     context: &pango::Context,
     palette: &Palette,
-    zoom: f64,
-    _visible: Rect,
     cairo_bounds: &graphene::Rect,
 ) {
     let mut labels: Vec<(String, Point)> = Vec::new();
@@ -829,7 +1159,7 @@ fn draw_connectors(
 
             let _ = cr.save();
             set_color(&cr, &palette.accent);
-            cr.set_line_width(1.8 / zoom);
+            cr.set_line_width(2.2);
             cr.set_line_cap(cairo::LineCap::Round);
             cr.move_to(start.x, start.y);
             cr.line_to(end.x, end.y);
@@ -870,7 +1200,7 @@ fn draw_connectors(
         {
             let background = Rect::new(x - 7.0, y - 3.0, width + 14.0, height + 6.0);
             let cr = snapshot.append_cairo(&rect_to_graphene(background));
-            rounded_rect(&cr, background, 6.0 / zoom);
+            rounded_rect(&cr, background, 8.0);
             set_color(&cr, &palette.label_background);
             let _ = cr.fill();
         }
@@ -887,9 +1217,8 @@ fn draw_hud(
     status: &str,
     palette: &Palette,
 ) {
-    let layout = markdown::one_line_layout(context, status, width.min(720.0) - 40.0, 9.5, false);
-    let (pixel_width, _) = layout.pixel_size();
-    let pill_width = pixel_width as f64 + 24.0;
+    let pill_width = (width - 28.0).clamp(260.0, 680.0);
+    let layout = markdown::one_line_layout(context, status, pill_width - 24.0, 9.5, false);
     let pill_height = 30.0;
     let x = 14.0;
     let y = height - pill_height - 14.0;
@@ -933,6 +1262,26 @@ fn append_layout(
     snapshot.translate(&graphene::Point::new(x as f32, y as f32));
     snapshot.append_layout(layout, color);
     snapshot.restore();
+}
+
+fn draw_resize_handle(snapshot: &gtk::Snapshot, face: Rect, zoom: f64, palette: &Palette) {
+    let zoom = zoom.max(0.0001);
+    let size = 10.0 / zoom;
+    let inset = 3.0 / zoom;
+    let handle = Rect::new(
+        face.right() - size - inset,
+        face.bottom() - size - inset,
+        size,
+        size,
+    );
+
+    let cr = snapshot.append_cairo(&rect_to_graphene(handle));
+    rounded_rect(&cr, handle, 2.5 / zoom);
+    set_color(&cr, &palette.accent);
+    let _ = cr.fill_preserve();
+    cr.set_line_width(1.5 / zoom);
+    set_color(&cr, &palette.card);
+    let _ = cr.stroke();
 }
 
 fn set_color(cr: &cairo::Context, color: &gdk::RGBA) {

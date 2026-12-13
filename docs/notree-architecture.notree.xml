@@ -124,7 +124,7 @@ docs/
 
 - 本文件只使用已定义的 v1 元素，应当始终通过格式校验。
 - 骨架已经可以打开它：自绘画布、面/线、缩放与保存。
-- 画布底部的源码面已指向真实 Rust 模块与行区间，架构笔记与代码开始互相指路。
+- 画布底部的两组源码锚点已指向真实 Rust 模块与行区间，架构笔记与代码开始互相指路。
 
 格式不是纸面设计——它从第一天起就承载真实内容。
 ]]></note>
@@ -215,7 +215,9 @@ notree/
 - 依赖：gtk4 0.11、libadwaita 0.9、roxmltree 0.21（只读解析）+ 手写稳定写出器、pulldown-cmark 0.13；sourceview5 与 poppler-rs 在编辑器 / PDF 阶段接入。
 - `notree-core` 不依赖 GTK，可在测试与未来 CLI 中复用；`notree-app` 只做呈现与交互。
 - 错误分层：core 返回可恢复错误；UI 负责提示，不以 panic 结束。
-- 状态：单一 `Workspace` / `Notebook` 可变模型 + 命令栈；UI 订阅变更并重绘。
+- 工作台：侧栏分「文件」与「笔记本」两个视图；双击面打开右侧编辑检查器；Git 管理器负责状态与提交。
+- 交互：标题栏拖动移动面、正文拖动平移、空格/中键平移、Ctrl+Z 撤销、Ctrl+S 保存。
+- 状态：单一 `Workspace` / `Notebook` 可变模型 + 内存快照撤销栈；UI 订阅变更并重绘。
 - 首版 UI 直接用 Rust 构建；Blueprint 留作后续可选，不阻塞。
 ]]></note>
     </face>
@@ -237,10 +239,12 @@ notree/
 - 文字与线宽随缩放矢量绘制，放大 400% 不模糊。
 - 命中测试：指针坐标逆变换到场景坐标，按面矩形与连线路径判定。
 
-## 交互（M1）
-- 平移：滚轮、触摸板、空格拖拽；缩放：Ctrl+滚轮与 +/−。
-- 工具：选择、平移、备注面、源码面、图片面、连线、区域。
-- 移动、缩放、文本编辑、增删面线均进入撤销/重做栈。
+## 交互
+- 平移：滚轮、触摸板、空格/中键拖拽，或在面正文上拖动；缩放：Ctrl+滚轮与 Ctrl+=/-。
+- 面的标题栏是移动抓取区；正文拖动只平移，避免浏览时意外改动布局。
+- 双击面打开右侧检查器，实时编辑标题与 Markdown 正文；右下角手柄缩放面。
+- 移动、缩放、文本编辑进入内存快照撤销栈（Ctrl+Z / Ctrl+Shift+Z）。
+- 场景控件按缩放一致变换；面内容裁剪在面矩形内。
 
 ## 已知风险
 - 自绘控件的无障碍能力弱于原生控件：首版以叠加编辑器、键盘操作保底，后续补可访问名称与角色。
@@ -268,12 +272,22 @@ notree/
     <face id="f_src_canvas" type="code" title="画布引擎（源码面）" x="1680" y="1900" width="760" height="440">
       <code path="crates/notree-app/src/canvas.rs" start="1" end="80"/>
     </face>
+    <face id="f_src_sidebar" type="code" title="侧栏工作台（源码面）" x="80" y="2480" width="760" height="440">
+      <code path="crates/notree-app/src/sidebar.rs" start="1" end="80"/>
+    </face>
+    <face id="f_src_inspector" type="code" title="编辑检查器（源码面）" x="880" y="2480" width="760" height="440">
+      <code path="crates/notree-app/src/inspector.rs" start="1" end="80"/>
+    </face>
+    <face id="f_src_git" type="code" title="Git 集成（源码面）" x="1680" y="2480" width="760" height="440">
+      <code path="crates/notree-core/src/git.rs" start="1" end="80"/>
+    </face>
   </faces>
   <frames>
     <frame id="fr_goals" title="目标、原则与路线" x="40" y="80" width="520" height="1740"/>
     <frame id="fr_format" title="笔记本模型、格式与存取" x="600" y="80" width="1240" height="1740"/>
     <frame id="fr_app" title="应用实现与未决" x="1880" y="80" width="640" height="1560"/>
     <frame id="fr_source" title="源码锚点：实现验证格式" x="40" y="1860" width="2480" height="540"/>
+    <frame id="fr_source_ui" title="源码锚点：工作台与 Git" x="40" y="2440" width="2480" height="540"/>
   </frames>
   <connectors>
     <connector id="c_vision_principles" type="arrow">

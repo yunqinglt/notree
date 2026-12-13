@@ -29,6 +29,9 @@ pub enum Error {
     #[error("恢复日志无效：{0}")]
     Recovery(String),
 
+    #[error("Git 操作失败：{0}")]
+    Git(String),
+
     #[error("JSON 序列化失败：{0}")]
     Json(#[from] serde_json::Error),
 }

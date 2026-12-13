@@ -1,5 +1,7 @@
 mod app;
 mod canvas;
+mod git_ui;
+mod inspector;
 mod markdown;
 mod sidebar;
 
