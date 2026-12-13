@@ -14,6 +14,7 @@ use crate::canvas::NotreeCanvas;
 use crate::git_ui;
 use crate::inspector::Inspector;
 use crate::sidebar::Sidebar;
+use crate::toolbar;
 
 const APP_ID: &str = "io.github.yunqinglt.Notree";
 
@@ -31,6 +32,8 @@ pub fn run(workspace_path: PathBuf) -> glib::ExitCode {
 }
 
 fn build_window(app: &adw::Application, workspace_path: PathBuf) {
+    toolbar::install_css();
+
     let workspace = match Workspace::open(&workspace_path) {
         Ok(workspace) => workspace,
         Err(error) => {
@@ -58,6 +61,16 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     sidebar_toggle.add_css_class("flat");
     header.pack_start(&sidebar_toggle);
 
+    let undo_button = gtk::Button::from_icon_name("edit-undo-symbolic");
+    undo_button.set_tooltip_text(Some("撤销（Ctrl+Z）"));
+    undo_button.add_css_class("flat");
+    header.pack_start(&undo_button);
+
+    let redo_button = gtk::Button::from_icon_name("edit-redo-symbolic");
+    redo_button.set_tooltip_text(Some("重做（Ctrl+Shift+Z / Ctrl+Y）"));
+    redo_button.add_css_class("flat");
+    header.pack_start(&redo_button);
+
     let git_button = gtk::Button::new();
     git_button.add_css_class("flat");
     git_button.set_tooltip_text(Some("Git 管理器"));
@@ -65,6 +78,7 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     git_box.append(&gtk::Image::from_icon_name("vcs-branch-symbolic"));
     let git_branch_label = gtk::Label::new(Some("Git"));
     git_branch_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    git_branch_label.set_max_width_chars(24);
     git_box.append(&git_branch_label);
     let git_changes_label = gtk::Label::new(None);
     git_changes_label.add_css_class("dim-label");
@@ -124,15 +138,62 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     split.set_show_sidebar(true);
     split.set_sidebar_position(gtk::PackType::Start);
     split.set_sidebar_width_fraction(0.23);
-    split.set_content(Some(&canvas_overlay));
+    split.set_content(Some(&canvas_overlay.clone()));
 
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&split));
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header);
+    toolbar_view.set_content(Some(&split));
 
     let toast_overlay = adw::ToastOverlay::new();
-    toast_overlay.set_child(Some(&toolbar));
+    toast_overlay.set_child(Some(&toolbar_view));
     window.set_content(Some(&toast_overlay));
+
+    {
+        let bar = toolbar::build(
+            &canvas,
+            workspace.root(),
+            window.upcast_ref::<gtk::Window>(),
+            &toast_overlay,
+        );
+        canvas_overlay.add_overlay(&bar);
+    }
+
+    {
+        let toast_overlay = toast_overlay.clone();
+        canvas.set_status_handler(move |message| toast(&toast_overlay, message));
+    }
+
+    let undo_action: Rc<dyn Fn()> = {
+        let canvas = canvas.clone();
+        let toast_overlay = toast_overlay.clone();
+        Rc::new(move || {
+            if canvas.undo() {
+                toast(&toast_overlay, "已撤销上一步操作");
+            } else {
+                toast(&toast_overlay, "没有可撤销的操作");
+            }
+        })
+    };
+    let redo_action: Rc<dyn Fn()> = {
+        let canvas = canvas.clone();
+        let toast_overlay = toast_overlay.clone();
+        Rc::new(move || {
+            if canvas.redo() {
+                toast(&toast_overlay, "已重做");
+            } else {
+                toast(&toast_overlay, "没有可重做的操作");
+            }
+        })
+    };
+
+    {
+        let undo_action = undo_action.clone();
+        undo_button.connect_clicked(move |_| undo_action());
+    }
+    {
+        let redo_action = redo_action.clone();
+        redo_button.connect_clicked(move |_| redo_action());
+    }
 
     let current_path: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
     let base_title: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -310,15 +371,33 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
 
     {
         let canvas = canvas.clone();
-        zoom_in.connect_clicked(move |_| canvas.zoom_in());
+        let toast_overlay = toast_overlay.clone();
+        zoom_in.connect_clicked(move |_| {
+            canvas.zoom_in();
+            toast(
+                &toast_overlay,
+                format!("已放大到 {:.0}%", canvas.zoom_percent()),
+            );
+        });
     }
     {
         let canvas = canvas.clone();
-        zoom_out.connect_clicked(move |_| canvas.zoom_out());
+        let toast_overlay = toast_overlay.clone();
+        zoom_out.connect_clicked(move |_| {
+            canvas.zoom_out();
+            toast(
+                &toast_overlay,
+                format!("已缩小到 {:.0}%", canvas.zoom_percent()),
+            );
+        });
     }
     {
         let canvas = canvas.clone();
-        fit.connect_clicked(move |_| canvas.fit_view());
+        let toast_overlay = toast_overlay.clone();
+        fit.connect_clicked(move |_| {
+            canvas.fit_view();
+            toast(&toast_overlay, "已适应画布");
+        });
     }
     {
         let save_current = save_current.clone();
@@ -348,9 +427,29 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     {
         let save_current = save_current.clone();
         let canvas = canvas.clone();
+        let toast_overlay = toast_overlay.clone();
+        let undo_action = undo_action.clone();
+        let redo_action = redo_action.clone();
         let key_controller = gtk::EventControllerKey::new();
         key_controller.connect_key_pressed(move |_, key, _keycode, state| {
-            if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+            let control = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+
+            if !control {
+                if key == gdk::Key::Delete && canvas.has_focus() {
+                    if canvas.delete_selected() {
+                        toast(&toast_overlay, "已删除选中的面");
+                    } else {
+                        toast(&toast_overlay, "没有选中的面");
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::Escape {
+                    if canvas.clear_selection() {
+                        toast(&toast_overlay, "已取消选择");
+                    }
+                    return glib::Propagation::Stop;
+                }
                 return glib::Propagation::Proceed;
             }
 
@@ -361,21 +460,64 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
                 }
                 gdk::Key::plus | gdk::Key::equal => {
                     canvas.zoom_in();
+                    toast(
+                        &toast_overlay,
+                        format!("已放大到 {:.0}%", canvas.zoom_percent()),
+                    );
                     glib::Propagation::Stop
                 }
                 gdk::Key::minus => {
                     canvas.zoom_out();
+                    toast(
+                        &toast_overlay,
+                        format!("已缩小到 {:.0}%", canvas.zoom_percent()),
+                    );
                     glib::Propagation::Stop
                 }
                 gdk::Key::_0 => {
                     canvas.fit_view();
+                    toast(&toast_overlay, "已适应画布");
                     glib::Propagation::Stop
                 }
                 gdk::Key::z | gdk::Key::Z => {
-                    if state.contains(gdk::ModifierType::SHIFT_MASK) {
-                        canvas.redo();
+                    if shift {
+                        redo_action();
                     } else {
-                        canvas.undo();
+                        undo_action();
+                    }
+                    glib::Propagation::Stop
+                }
+                gdk::Key::y | gdk::Key::Y => {
+                    redo_action();
+                    glib::Propagation::Stop
+                }
+                // 只有画布拥有焦点时才接管剪贴板，避免抢走检查器输入框的原生编辑行为。
+                gdk::Key::c | gdk::Key::C if canvas.has_focus() => {
+                    if canvas.copy_selected() {
+                        toast(&toast_overlay, "已复制面的 XML 片段");
+                    } else {
+                        toast(&toast_overlay, "没有选中的面");
+                    }
+                    glib::Propagation::Stop
+                }
+                gdk::Key::x | gdk::Key::X if canvas.has_focus() => {
+                    if canvas.copy_selected() {
+                        canvas.delete_selected();
+                        toast(&toast_overlay, "已剪切选中的面");
+                    } else {
+                        toast(&toast_overlay, "没有选中的面");
+                    }
+                    glib::Propagation::Stop
+                }
+                gdk::Key::v | gdk::Key::V if canvas.has_focus() => {
+                    paste_from_clipboard(&canvas, &toast_overlay);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::d | gdk::Key::D if canvas.has_focus() => {
+                    if canvas.duplicate_selected().is_some() {
+                        toast(&toast_overlay, "已创建面的副本");
+                    } else {
+                        toast(&toast_overlay, "没有选中的面");
                     }
                     glib::Propagation::Stop
                 }
@@ -483,4 +625,20 @@ fn toast(overlay: &adw::ToastOverlay, message: impl AsRef<str>) {
     let toast = adw::Toast::new(message.as_ref());
     toast.set_timeout(4);
     overlay.add_toast(toast);
+}
+
+fn paste_from_clipboard(canvas: &NotreeCanvas, toast_overlay: &adw::ToastOverlay) {
+    let clipboard = canvas.display().clipboard();
+    let canvas = canvas.clone();
+    let toast_overlay = toast_overlay.clone();
+
+    clipboard.read_text_async(None::<&gtk::gio::Cancellable>, move |result| match result {
+        Ok(Some(text)) => {
+            if let Err(error) = canvas.paste_fragment(text.as_str()) {
+                toast(&toast_overlay, format!("粘贴失败：{error}"));
+            }
+        }
+        Ok(None) => toast(&toast_overlay, "剪贴板为空"),
+        Err(error) => toast(&toast_overlay, format!("无法读取剪贴板：{error}")),
+    });
 }

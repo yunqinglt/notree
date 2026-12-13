@@ -31,6 +31,7 @@ fn sample_notebook() -> Notebook {
                     start: Some(1),
                     end: Some(10),
                     revision: Some("HEAD".to_string()),
+                    language: Some("Rust".to_string()),
                 },
             },
             Face {
@@ -40,6 +41,24 @@ fn sample_notebook() -> Notebook {
                 kind: FaceKind::Image {
                     path: "docs/assets/images/f_image__shot.png".to_string(),
                     fit: ImageFit::Cover,
+                },
+            },
+            Face {
+                id: "f_pdf".to_string(),
+                title: "规格书".to_string(),
+                rect: Rect::new(820.0, 10.0, 460.0, 560.0),
+                kind: FaceKind::Pdf {
+                    path: "docs/assets/pdf/spec.pdf".to_string(),
+                    page: 2,
+                },
+            },
+            Face {
+                id: "f_web".to_string(),
+                title: "项目主页".to_string(),
+                rect: Rect::new(820.0, 600.0, 520.0, 360.0),
+                kind: FaceKind::Web {
+                    url: "https://github.com/yunqinglt/notree".to_string(),
+                    snapshot: Some("docs/assets/web/preview.png".to_string()),
                 },
             },
         ],
@@ -97,6 +116,7 @@ fn rejects_path_escape() {
         start: None,
         end: None,
         revision: None,
+        language: None,
     };
     let error = xml::to_string(&notebook).expect_err("must reject path escape");
     assert!(error.to_string().contains("路径非法"), "{error}");
@@ -122,16 +142,41 @@ fn self_hosted_notebook_is_valid_and_round_trips() {
         .expect("repository root");
     let workspace = Workspace::open(root).expect("open workspace");
     for face in &notebook.faces {
-        if let FaceKind::Code { path, .. } = &face.kind {
-            let resolved = workspace.resolve(path).expect("resolve code path");
+        let referenced = match &face.kind {
+            FaceKind::Code { path, .. } => Some(path.clone()),
+            FaceKind::Image { path, .. } => Some(path.clone()),
+            FaceKind::Pdf { path, .. } => Some(path.clone()),
+            FaceKind::Web { snapshot, .. } => snapshot.clone(),
+            FaceKind::Note { .. } => None,
+        };
+        if let Some(path) = referenced {
+            let resolved = workspace.resolve(&path).expect("resolve asset path");
             assert!(
                 resolved.is_file(),
-                "code face {} references missing file {}",
+                "face {} references missing file {}",
                 face.id,
                 resolved.display()
             );
         }
     }
+}
+
+#[test]
+fn face_fragments_round_trip() {
+    let notebook = sample_notebook();
+    for face in &notebook.faces {
+        let fragment = xml::face_fragment(face).expect("serialize face fragment");
+        assert!(fragment.starts_with("<face "), "{fragment}");
+        assert!(!fragment.contains("<notebook"), "{fragment}");
+        let parsed = xml::parse_face_fragment(&fragment).expect("parse face fragment");
+        assert_eq!(parsed, vec![face.clone()]);
+    }
+}
+
+#[test]
+fn rejects_unknown_fragment_root() {
+    let error = xml::parse_face_fragment("<notebook/>").expect_err("must reject notebook");
+    assert!(error.to_string().contains("face"), "{error}");
 }
 
 #[test]

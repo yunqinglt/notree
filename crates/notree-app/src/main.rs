@@ -4,6 +4,8 @@ mod git_ui;
 mod inspector;
 mod markdown;
 mod sidebar;
+mod source;
+mod toolbar;
 
 use std::path::PathBuf;
 

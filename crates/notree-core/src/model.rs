@@ -134,8 +134,16 @@ impl Notebook {
                     start,
                     end,
                     revision: _,
+                    language,
                 } => {
                     paths::validate_repo_path(path)?;
+                    if let Some(language) = language
+                        && (language.trim().is_empty()
+                            || language.len() > 80
+                            || language.chars().any(char::is_control))
+                    {
+                        return Err(Error::Invalid(format!("面 {} 的编程语言标记非法", face.id)));
+                    }
                     match (start, end) {
                         (Some(start), Some(end)) if *start >= 1 && end >= start => {}
                         (Some(start), None) if *start >= 1 => {}
@@ -158,6 +166,26 @@ impl Notebook {
                 }
                 FaceKind::Image { path, .. } => {
                     paths::validate_repo_path(path)?;
+                }
+                FaceKind::Pdf { path, page } => {
+                    paths::validate_repo_path(path)?;
+                    if *page == 0 {
+                        return Err(Error::Invalid(format!(
+                            "面 {} 的 PDF 页码必须从 1 开始",
+                            face.id
+                        )));
+                    }
+                }
+                FaceKind::Web { url, snapshot } => {
+                    if url.trim().is_empty()
+                        || url.len() > 2048
+                        || url.chars().any(char::is_control)
+                    {
+                        return Err(Error::Invalid(format!("面 {} 的网页地址非法", face.id)));
+                    }
+                    if let Some(snapshot) = snapshot {
+                        paths::validate_repo_path(snapshot)?;
+                    }
                 }
             }
         }
@@ -248,10 +276,22 @@ pub enum FaceKind {
         start: Option<u32>,
         end: Option<u32>,
         revision: Option<String>,
+        /// 显式指定的语法高亮语言；`None` 表示按文件扩展名自动检测。
+        language: Option<String>,
     },
     Image {
         path: String,
         fit: ImageFit,
+    },
+    Pdf {
+        path: String,
+        /// 从 1 开始的页码。
+        page: u32,
+    },
+    Web {
+        url: String,
+        /// 预渲染的静态快照，仓库根相对路径。
+        snapshot: Option<String>,
     },
 }
 
@@ -261,6 +301,8 @@ impl FaceKind {
             FaceKind::Note { .. } => "note",
             FaceKind::Code { .. } => "code",
             FaceKind::Image { .. } => "image",
+            FaceKind::Pdf { .. } => "pdf",
+            FaceKind::Web { .. } => "web",
         }
     }
 }

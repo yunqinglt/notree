@@ -90,58 +90,7 @@ pub fn to_string(notebook: &Notebook) -> Result<String> {
 
     output.push_str("  <faces>\n");
     for face in &notebook.faces {
-        let rect = face.rect;
-        writeln!(
-            output,
-            "    <face id=\"{}\" type=\"{}\" title=\"{}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">",
-            escape(&face.id),
-            face.kind.type_name(),
-            escape(&face.title),
-            num(rect.x),
-            num(rect.y),
-            num(rect.width),
-            num(rect.height)
-        )
-        .expect("writing to String cannot fail");
-
-        match &face.kind {
-            FaceKind::Note { markdown } => {
-                output.push_str("      <note format=\"markdown\"><![CDATA[\n");
-                // 若正文包含 CDATA 结束序列，拆成多个 CDATA 区段。解析时会按顺序拼接。
-                output.push_str(&markdown.replace("]]>", "]]]]><![CDATA[>"));
-                output.push_str("]]></note>\n");
-            }
-            FaceKind::Code {
-                path,
-                start,
-                end,
-                revision,
-            } => {
-                write!(output, "      <code path=\"{}\"", escape(path))
-                    .expect("writing to String cannot fail");
-                if let Some(start) = start {
-                    write!(output, " start=\"{start}\"").expect("writing to String cannot fail");
-                }
-                if let Some(end) = end {
-                    write!(output, " end=\"{end}\"").expect("writing to String cannot fail");
-                }
-                if let Some(revision) = revision {
-                    write!(output, " revision=\"{}\"", escape(revision))
-                        .expect("writing to String cannot fail");
-                }
-                output.push_str("/>\n");
-            }
-            FaceKind::Image { path, fit } => {
-                writeln!(
-                    output,
-                    "      <image path=\"{}\" fit=\"{}\"/>",
-                    escape(path),
-                    fit.as_str()
-                )
-                .expect("writing to String cannot fail");
-            }
-        }
-        output.push_str("    </face>\n");
+        write_face(&mut output, face, "    ");
     }
     output.push_str("  </faces>\n");
 
@@ -183,6 +132,141 @@ pub fn to_string(notebook: &Notebook) -> Result<String> {
 
     output.push_str("</notebook>\n");
     Ok(output)
+}
+
+/// 把一个面写成可单独复制、粘贴的 XML 片段。
+///
+/// 片段不带 XML 声明，格式与笔记本内的 `<face>` 元素一致。
+pub fn face_fragment(face: &Face) -> Result<String> {
+    let probe = Notebook {
+        version: FORMAT_VERSION,
+        id: "fragment".to_string(),
+        title: "fragment".to_string(),
+        faces: vec![face.clone()],
+        frames: Vec::new(),
+        connectors: Vec::new(),
+    };
+    probe.validate()?;
+
+    let mut output = String::new();
+    write_face(&mut output, face, "");
+    Ok(output)
+}
+
+/// 解析剪贴板中的面片段。同时接受 `<face>` 与包着若干面的 `<faces>` 容器。
+pub fn parse_face_fragment(text: &str) -> Result<Vec<Face>> {
+    let document = Document::parse(text)?;
+    let root = document.root_element();
+
+    let faces = match root.tag_name().name() {
+        "face" => vec![parse_face(root)?],
+        "faces" => root
+            .children()
+            .filter(|node| node.is_element() && node.tag_name().name() == "face")
+            .map(parse_face)
+            .collect::<Result<Vec<_>>>()?,
+        other => {
+            return Err(Error::Invalid(format!(
+                "剪贴板内容应为 <face> 或 <faces>，实际为 <{other}>"
+            )));
+        }
+    };
+
+    if faces.is_empty() {
+        return Err(Error::Invalid("剪贴板中没有面".to_string()));
+    }
+
+    // 借助笔记本校验器复用坐标、路径、语言等所有字段检查。
+    Notebook {
+        version: FORMAT_VERSION,
+        id: "fragment".to_string(),
+        title: "fragment".to_string(),
+        faces: faces.clone(),
+        frames: Vec::new(),
+        connectors: Vec::new(),
+    }
+    .validate()?;
+
+    Ok(faces)
+}
+
+fn write_face(output: &mut String, face: &Face, indent: &str) {
+    let inner = format!("{indent}  ");
+    let rect = face.rect;
+    writeln!(
+        output,
+        "{indent}<face id=\"{}\" type=\"{}\" title=\"{}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">",
+        escape(&face.id),
+        face.kind.type_name(),
+        escape(&face.title),
+        num(rect.x),
+        num(rect.y),
+        num(rect.width),
+        num(rect.height)
+    )
+    .expect("writing to String cannot fail");
+
+    match &face.kind {
+        FaceKind::Note { markdown } => {
+            writeln!(output, "{inner}<note format=\"markdown\"><![CDATA[")
+                .expect("writing to String cannot fail");
+            // 若正文包含 CDATA 结束序列，拆成多个 CDATA 区段。解析时会按顺序拼接。
+            output.push_str(&markdown.replace("]]>", "]]]]><![CDATA[>"));
+            output.push_str("]]></note>\n");
+        }
+        FaceKind::Code {
+            path,
+            start,
+            end,
+            revision,
+            language,
+        } => {
+            write!(output, "{inner}<code path=\"{}\"", escape(path))
+                .expect("writing to String cannot fail");
+            if let Some(start) = start {
+                write!(output, " start=\"{start}\"").expect("writing to String cannot fail");
+            }
+            if let Some(end) = end {
+                write!(output, " end=\"{end}\"").expect("writing to String cannot fail");
+            }
+            if let Some(revision) = revision {
+                write!(output, " revision=\"{}\"", escape(revision))
+                    .expect("writing to String cannot fail");
+            }
+            if let Some(language) = language {
+                write!(output, " language=\"{}\"", escape(language))
+                    .expect("writing to String cannot fail");
+            }
+            output.push_str("/>\n");
+        }
+        FaceKind::Image { path, fit } => {
+            writeln!(
+                output,
+                "{inner}<image path=\"{}\" fit=\"{}\"/>",
+                escape(path),
+                fit.as_str()
+            )
+            .expect("writing to String cannot fail");
+        }
+        FaceKind::Pdf { path, page } => {
+            writeln!(
+                output,
+                "{inner}<pdf path=\"{}\" page=\"{page}\"/>",
+                escape(path)
+            )
+            .expect("writing to String cannot fail");
+        }
+        FaceKind::Web { url, snapshot } => {
+            write!(output, "{inner}<web url=\"{}\"", escape(url))
+                .expect("writing to String cannot fail");
+            if let Some(snapshot) = snapshot {
+                write!(output, " snapshot=\"{}\"", escape(snapshot))
+                    .expect("writing to String cannot fail");
+            }
+            output.push_str("/>\n");
+        }
+    }
+    writeln!(output, "{indent}</face>").expect("writing to String cannot fail");
 }
 
 fn write_endpoint(output: &mut String, tag: &str, endpoint: &Endpoint) {
@@ -238,11 +322,13 @@ fn parse_face(node: Node<'_, '_>) -> Result<Face> {
             let start = optional_u32(code, "start")?;
             let end = optional_u32(code, "end")?;
             let revision = code.attribute("revision").map(str::to_owned);
+            let language = code.attribute("language").map(str::to_owned);
             FaceKind::Code {
                 path,
                 start,
                 end,
                 revision,
+                language,
             }
         }
         "image" => {
@@ -254,6 +340,23 @@ fn parse_face(node: Node<'_, '_>) -> Result<Face> {
                 None => ImageFit::default(),
             };
             FaceKind::Image { path, fit }
+        }
+        "pdf" => {
+            let pdf = child_element(node, "pdf")
+                .ok_or_else(|| Error::Invalid(format!("面 {id} 缺少 <pdf> 子元素")))?;
+            FaceKind::Pdf {
+                path: required_attr(pdf, "path")?,
+                page: optional_u32(pdf, "page")?
+                    .ok_or_else(|| Error::Invalid(format!("面 {id} 的 <pdf> 缺少页码")))?,
+            }
+        }
+        "web" => {
+            let web = child_element(node, "web")
+                .ok_or_else(|| Error::Invalid(format!("面 {id} 缺少 <web> 子元素")))?;
+            FaceKind::Web {
+                url: required_attr(web, "url")?,
+                snapshot: web.attribute("snapshot").map(str::to_owned),
+            }
         }
         other => return Err(Error::UnsupportedFaceType(other.to_string())),
     };

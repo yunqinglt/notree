@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="1754" viewBox="0 0 1240 1754">
+  <rect width="1240" height="1754" fill="#ffffff"/>
+  <rect x="0" y="0" width="1240" height="14" fill="#78a9f0"/>
+  <g font-family="Noto Sans CJK SC, Noto Sans, sans-serif">
+    <text x="96" y="116" font-size="22" fill="#7a8290">NOTREE · 格式规范</text>
+    <text x="96" y="184" font-size="48" font-weight="700" fill="#14171c">笔记本格式 v1</text>
+    <text x="96" y="224" font-size="20" fill="#5c6470">一个文件，一棵仓库，一张可复原的图。</text>
+    <line x1="96" y1="258" x2="1144" y2="258" stroke="#d8dde5" stroke-width="2"/>
+
+    <text x="96" y="318" font-size="26" font-weight="700" fill="#14171c">1. 文件</text>
+    <text x="96" y="358" font-size="19" fill="#3c434d">每个笔记本是一个 UTF-8 编码的 *.notree.xml 文件，通常位于仓库的 docs/ 目录。</text>
+    <text x="96" y="392" font-size="19" fill="#3c434d">源码不复制；面通过仓库根相对路径引用它，附件按类型存入 docs/assets/。</text>
+
+    <text x="96" y="462" font-size="26" font-weight="700" fill="#14171c">2. 元素</text>
+    <rect x="96" y="492" width="1048" height="230" rx="12" fill="#f5f7fa" stroke="#e2e7ee"/>
+    <g font-size="19" fill="#2c333c">
+      <text x="124" y="532"><tspan font-weight="700">face</tspan> —— 承载内容的卡片：note / code / image / pdf / web。</text>
+      <text x="124" y="576"><tspan font-weight="700">connector</tspan> —— 两个面之间的箭头或直线，可带行号 / 页码锚点。</text>
+      <text x="124" y="620"><tspan font-weight="700">frame</tspan> —— 纯视觉的区域分组，不改变面的坐标。</text>
+      <text x="124" y="664"><tspan font-weight="700">note</tspan> —— Markdown 正文写在 CDATA 内，其余字段保持 XML 的稳定次序。</text>
+      <text x="124" y="708">所有 id 必须匹配 [A-Za-z][A-Za-z0-9_-]*，并在同一文件内唯一。</text>
+    </g>
+
+    <text x="96" y="798" font-size="26" font-weight="700" fill="#14171c">3. 不变量</text>
+    <g font-size="19" fill="#3c434d">
+      <text x="116" y="842">• 写出器必须是规范形式：同一模型永远产生相同字节。</text>
+      <text x="116" y="878">• 坐标必须是有限数值，宽高为正；连线的两端必须指向存在的面。</text>
+      <text x="116" y="914">• 源码行区间从 1 开始；PDF 页码从 1 开始；路径不得逃出仓库根目录。</text>
+      <text x="116" y="950">• 视口位置、缩放与窗口状态不写入笔记本，避免无意义的 git 变更。</text>
+      <text x="116" y="986">• 剪贴板只交换独立的 &lt;face&gt; 片段；粘贴时重新分配 id 与位置。</text>
+    </g>
+
+    <text x="96" y="1068" font-size="26" font-weight="700" fill="#14171c">4. 存储</text>
+    <text x="96" y="1108" font-size="19" fill="#3c434d">保存采用“重新解析 → 临时文件 → fsync → 原子重命名”，确保磁盘上永远是完整文件。</text>
+    <text x="96" y="1142" font-size="19" fill="#3c434d">编辑期间在 XDG state 目录写入恢复快照；异常退出后，下次启动提供恢复入口。</text>
+
+    <text x="96" y="1218" font-size="26" font-weight="700" fill="#14171c">5. 版本</text>
+    <text x="96" y="1258" font-size="19" fill="#3c434d">当前 version = 1。未知主版本拒绝打开；向后兼容的字段增加必须保持旧文件可解析。</text>
+
+    <rect x="96" y="1330" width="1048" height="250" rx="14" fill="#1c1e24"/>
+    <text x="124" y="1376" font-family="Noto Sans Mono CJK SC, monospace" font-size="18" fill="#9aa4b2">&lt;notebook version="1" id="nb_demo" title="演示"&gt;</text>
+    <text x="148" y="1412" font-family="Noto Sans Mono CJK SC, monospace" font-size="18" fill="#9aa4b2">&lt;face id="f_code" type="code" title="入口" …&gt;</text>
+    <text x="172" y="1448" font-family="Noto Sans Mono CJK SC, monospace" font-size="18" fill="#9aa4b2">&lt;code path="crates/notree-app/src/main.rs" language="Rust"/&gt;</text>
+    <text x="148" y="1484" font-family="Noto Sans Mono CJK SC, monospace" font-size="18" fill="#9aa4b2">&lt;/face&gt;</text>
+    <text x="124" y="1520" font-family="Noto Sans Mono CJK SC, monospace" font-size="18" fill="#9aa4b2">&lt;connector id="c_1" type="arrow"&gt;…&lt;/connector&gt;</text>
+    <text x="124" y="1556" font-family="Noto Sans Mono CJK SC, monospace" font-size="18" fill="#9aa4b2">&lt;/notebook&gt;</text>
+
+    <line x1="96" y1="1640" x2="1144" y2="1640" stroke="#d8dde5" stroke-width="1"/>
+    <text x="96" y="1680" font-size="17" fill="#8b929d">Notree · 架构笔记本的 PDF 测试附件 · 页码 1 / 1</text>
+    <text x="1144" y="1680" text-anchor="end" font-size="17" fill="#8b929d">docs/assets/pdf/notree-spec.pdf</text>
+  </g>
+</svg>

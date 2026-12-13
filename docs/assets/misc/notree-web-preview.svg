@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800">
+  <rect width="1200" height="800" fill="#f6f8fa"/>
+  <rect width="1200" height="64" fill="#24292f"/>
+  <circle cx="34" cy="32" r="10" fill="#fd8c73"/>
+  <circle cx="66" cy="32" r="10" fill="#f5c65b"/>
+  <circle cx="98" cy="32" r="10" fill="#6fd08c"/>
+  <text x="128" y="40" font-family="Noto Sans CJK SC, Noto Sans, sans-serif" font-size="17" fill="#c9d1d9">https://github.com/yunqinglt/notree</text>
+  <rect x="980" y="16" width="180" height="32" rx="16" fill="#2d333b"/>
+  <text x="1070" y="38" text-anchor="middle" font-family="Noto Sans CJK SC, Noto Sans, sans-serif" font-size="15" fill="#8b949e">静态快照</text>
+
+  <g font-family="Noto Sans CJK SC, Noto Sans, sans-serif">
+    <text x="64" y="140" font-size="30" fill="#57606a"><tspan fill="#0969da" font-weight="700">yunqinglt</tspan> / <tspan font-weight="700" fill="#24292f">notree</tspan></text>
+    <rect x="920" y="108" width="104" height="38" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="972" y="133" text-anchor="middle" font-size="16" fill="#24292f">Watch</text>
+    <rect x="1034" y="108" width="104" height="38" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="1086" y="133" text-anchor="middle" font-size="16" fill="#24292f">Fork</text>
+    <text x="64" y="178" font-size="17" fill="#57606a">以代码仓库为根、以无限画布为表达层的本地文档系统。</text>
+
+    <line x1="0" y1="212" x2="1200" y2="212" stroke="#d0d7de"/>
+    <text x="64" y="248" font-size="17" fill="#24292f">Code</text>
+    <text x="140" y="248" font-size="17" fill="#57606a">Issues</text>
+    <text x="224" y="248" font-size="17" fill="#57606a">Pull requests</text>
+    <text x="368" y="248" font-size="17" fill="#57606a">Actions</text>
+    <text x="464" y="248" font-size="17" fill="#57606a">Projects</text>
+    <line x1="56" y1="262" x2="124" y2="262" stroke="#fd8c73" stroke-width="3"/>
+
+    <rect x="64" y="304" width="1072" height="440" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+    <rect x="64" y="304" width="1072" height="54" rx="10" fill="#f6f8fa"/>
+    <rect x="64" y="348" width="1072" height="10" fill="#f6f8fa"/>
+    <text x="92" y="338" font-size="16" fill="#24292f">README.md</text>
+    <text x="1100" y="338" text-anchor="end" font-size="14" fill="#8b949e">GPL-3.0 · 文档与代码同仓</text>
+
+    <text x="96" y="404" font-size="34" font-weight="700" fill="#24292f">Notree</text>
+    <text x="96" y="446" font-size="18" fill="#57606a">GTK4 + Libadwaita 混合画布笔记软件，也是代码仓库管理其文档的一种新形式。</text>
+
+    <text x="96" y="502" font-size="22" font-weight="700" fill="#24292f">为什么是“不是树”</text>
+    <text x="96" y="538" font-size="17" fill="#3c434d">仓库提供文件之树，笔记表达关系之图。面承载内容，连线表达因果，区域做空间分组。</text>
+
+    <text x="96" y="594" font-size="22" font-weight="700" fill="#24292f">本轮能力</text>
+    <g font-size="17" fill="#3c434d">
+      <text x="112" y="630">• 面：笔记 Markdown、源码高亮、图片、PDF 页、静态网页与区域</text>
+      <text x="112" y="664">• 编辑：XML 片段复制/粘贴、常用快捷键、画布工具栏、浮层检查器</text>
+      <text x="112" y="698">• 可靠性：原子保存、恢复快照、Git 管理器、自举架构笔记本</text>
+    </g>
+
+    <rect x="96" y="722" width="240" height="1" fill="#d0d7de"/>
+    <text x="64" y="770" font-size="16" fill="#57606a">Static snapshot captured for the Notree architecture notebook · 2026-12</text>
+  </g>
+</svg>

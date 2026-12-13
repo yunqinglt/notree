@@ -295,6 +295,7 @@ impl State {
         ));
         label.set_xalign(0.0);
         label.set_ellipsize(pango::EllipsizeMode::Middle);
+        label.set_hexpand(true);
         label.add_css_class("dim-label");
         label.set_tooltip_text(Some(&format!("{}：{error}", path.display())));
         row.append(&label);
@@ -323,6 +324,8 @@ fn face_icon(kind: &FaceKind) -> &'static str {
         FaceKind::Note { .. } => "text-x-generic-symbolic",
         FaceKind::Code { .. } => "text-x-script-symbolic",
         FaceKind::Image { .. } => "image-x-generic-symbolic",
+        FaceKind::Pdf { .. } => "application-pdf-symbolic",
+        FaceKind::Web { .. } => "web-browser-symbolic",
     }
 }
 
@@ -331,6 +334,8 @@ fn face_kind_label(kind: &FaceKind) -> &'static str {
         FaceKind::Note { .. } => "笔记",
         FaceKind::Code { .. } => "源码",
         FaceKind::Image { .. } => "图片",
+        FaceKind::Pdf { .. } => "PDF",
+        FaceKind::Web { .. } => "网页",
     }
 }
 
@@ -386,6 +391,7 @@ fn append_code_directory(container: &gtk::Box, root: &Path, path: &Path, name: &
     let label = gtk::Label::new(Some(name));
     label.set_xalign(0.0);
     label.set_ellipsize(pango::EllipsizeMode::Middle);
+    label.set_hexpand(true);
     label_row.append(&label);
 
     let expander = gtk::Expander::new(None::<&str>);
@@ -430,6 +436,7 @@ fn append_code_file(container: &gtk::Box, path: &Path, name: &str, depth: usize)
     let label = gtk::Label::new(Some(name));
     label.set_xalign(0.0);
     label.set_ellipsize(pango::EllipsizeMode::Middle);
+    label.set_hexpand(true);
     label.add_css_class("dim-label");
     row.append(&label);
 

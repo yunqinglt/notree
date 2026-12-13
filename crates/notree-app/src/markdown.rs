@@ -20,13 +20,11 @@ pub fn note_layout(
     builder.finish(context, width, height)
 }
 
-pub fn code_layout(context: &pango::Context, text: &str, width: f64, height: f64) -> pango::Layout {
-    let layout = base_layout(context, text, CODE_PT, false, true);
-    layout.set_width(pango_units(width.max(1.0)));
-    layout.set_height(pango_units(height.max(1.0)));
-    layout.set_wrap(pango::WrapMode::Char);
-    layout.set_ellipsize(pango::EllipsizeMode::End);
-    layout
+pub fn code_font_description() -> pango::FontDescription {
+    let mut description = pango::FontDescription::new();
+    description.set_family("Monospace");
+    description.set_size((CODE_PT * pango::SCALE as f32) as i32);
+    description
 }
 
 /// 单行控件标题，超宽时以省略号收尾。

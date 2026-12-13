@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d1e24"/>
+      <stop offset="1" stop-color="#15161b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#78a9f0"/>
+      <stop offset="1" stop-color="#b48ef0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="720" fill="url(#bg)"/>
+  <circle cx="1080" cy="90" r="220" fill="#78a9f0" opacity="0.08"/>
+  <circle cx="120" cy="650" r="180" fill="#b48ef0" opacity="0.07"/>
+
+  <text x="64" y="92" font-family="Noto Sans CJK SC, Noto Sans, sans-serif" font-size="44" font-weight="700" fill="#f2f3f5">Notree · 自举架构分层</text>
+  <text x="64" y="132" font-family="Noto Sans CJK SC, Noto Sans, sans-serif" font-size="20" fill="#9aa0ac">同一份文档，既是代码仓库的说明书，也是软件自己的测试用例。</text>
+
+  <g font-family="Noto Sans CJK SC, Noto Sans, sans-serif">
+    <rect x="64" y="180" width="1072" height="112" rx="18" fill="#24262e" stroke="#3a3d49" stroke-width="1.5"/>
+    <rect x="64" y="180" width="8" height="112" rx="4" fill="#78a9f0"/>
+    <text x="100" y="224" font-size="26" font-weight="700" fill="#f2f3f5">界面层</text>
+    <text x="100" y="260" font-size="18" fill="#a9afba">GTK4 + Libadwaita · 两个侧栏视图（代码树 / 笔记本大纲）· 浮层检查器 · 画布工具栏</text>
+    <text x="1040" y="242" text-anchor="end" font-size="18" fill="#78a9f0">crates/notree-app</text>
+
+    <rect x="64" y="314" width="1072" height="112" rx="18" fill="#24262e" stroke="#3a3d49" stroke-width="1.5"/>
+    <rect x="64" y="314" width="8" height="112" rx="4" fill="#b48ef0"/>
+    <text x="100" y="358" font-size="26" font-weight="700" fill="#f2f3f5">画布层</text>
+    <text x="100" y="394" font-size="18" fill="#a9afba">面（Face）· 连线（Connector）· 区域（Frame）· 逐元素 Cairo 层 · 低缩放 LOD · 语法高亮与固定行号栏</text>
+    <text x="1040" y="376" text-anchor="end" font-size="18" fill="#b48ef0">canvas.rs · source.rs</text>
+
+    <rect x="64" y="448" width="1072" height="112" rx="18" fill="#24262e" stroke="#3a3d49" stroke-width="1.5"/>
+    <rect x="64" y="448" width="8" height="112" rx="4" fill="#6fd08c"/>
+    <text x="100" y="492" font-size="26" font-weight="700" fill="#f2f3f5">格式层</text>
+    <text x="100" y="528" font-size="18" fill="#a9afba">*.notree.xml · 稳定写出器 · CDATA 中的 Markdown · XML 片段剪贴板 · 路径与锚点校验</text>
+    <text x="1040" y="510" text-anchor="end" font-size="18" fill="#6fd08c">crates/notree-core</text>
+
+    <rect x="64" y="582" width="1072" height="82" rx="18" fill="#24262e" stroke="#3a3d49" stroke-width="1.5"/>
+    <rect x="64" y="582" width="8" height="82" rx="4" fill="#e8b565"/>
+    <text x="100" y="618" font-size="24" font-weight="700" fill="#f2f3f5">存储与协作</text>
+    <text x="100" y="646" font-size="17" fill="#a9afba">原子保存 · 崩溃恢复快照 · 仓库相对路径 · docs/assets 分类附件 · Git 状态与提交</text>
+  </g>
+
+  <rect x="64" y="690" width="1072" height="2" fill="url(#accent)" opacity="0.5"/>
+</svg>

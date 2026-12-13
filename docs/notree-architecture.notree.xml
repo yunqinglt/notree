@@ -265,22 +265,50 @@ notree/
 ]]></note>
     </face>
     <face id="f_src_model" type="code" title="核心模型（源码面）" x="80" y="1900" width="760" height="440">
-      <code path="crates/notree-core/src/model.rs" start="1" end="80"/>
+      <code path="crates/notree-core/src/model.rs" start="1" end="80" language="Rust"/>
     </face>
     <face id="f_src_xml" type="code" title="格式读写（源码面）" x="880" y="1900" width="760" height="440">
-      <code path="crates/notree-core/src/xml.rs" start="1" end="80"/>
+      <code path="crates/notree-core/src/xml.rs" start="1" end="80" language="Rust"/>
     </face>
     <face id="f_src_canvas" type="code" title="画布引擎（源码面）" x="1680" y="1900" width="760" height="440">
-      <code path="crates/notree-app/src/canvas.rs" start="1" end="80"/>
+      <code path="crates/notree-app/src/canvas.rs" start="1" end="80" language="Rust"/>
     </face>
     <face id="f_src_sidebar" type="code" title="侧栏工作台（源码面）" x="80" y="2480" width="760" height="440">
-      <code path="crates/notree-app/src/sidebar.rs" start="1" end="80"/>
+      <code path="crates/notree-app/src/sidebar.rs" start="1" end="80" language="Rust"/>
     </face>
     <face id="f_src_inspector" type="code" title="编辑检查器（源码面）" x="880" y="2480" width="760" height="440">
-      <code path="crates/notree-app/src/inspector.rs" start="1" end="80"/>
+      <code path="crates/notree-app/src/inspector.rs" start="1" end="80" language="Rust"/>
     </face>
     <face id="f_src_git" type="code" title="Git 集成（源码面）" x="1680" y="2480" width="760" height="440">
-      <code path="crates/notree-core/src/git.rs" start="1" end="80"/>
+      <code path="crates/notree-core/src/git.rs" start="1" end="80" language="Rust"/>
+    </face>
+    <face id="f_asset_note" type="note" title="附件与元素测试" x="80" y="3100" width="560" height="400">
+      <note format="markdown"><![CDATA[
+# 附件与元素测试
+
+这张画布同时承担多媒体的集成测试：
+
+- **图片面**：引用 `docs/assets/images/notree-layers.png`，验证纹理加载与 contain 适配。
+- **PDF 面**：引用 `docs/assets/pdf/notree-spec.pdf` 第 1 页，运行时由 `pdftoppm` 光栅化并缓存。
+- **静态网页面**：保存 URL 与预渲染快照，不依赖 WebKit 运行时。
+
+本轮交互能力也在自举画布上验证：
+
+- 画布工具栏：添加笔记 / 源码 / 图片 / PDF / 网页 / 区域 / 连线，删除选中面。
+- XML 片段剪贴板：Ctrl+C / X / V / D，粘贴时自动分配新 id 并落到视口中心。
+- 源码面：显式语言选择（此处为 Rust）、固定行号栏与语法高亮。
+- 交互反馈：快捷键操作会弹出 Toast；窗口左上角提供撤销 / 重做按钮。
+- 缩放：小缩放只画标题，大缩放逐元素渲染，不再残缺。
+]]></note>
+    </face>
+    <face id="f_asset_image" type="image" title="分层图（图片面）" x="700" y="3100" width="640" height="480">
+      <image path="docs/assets/images/notree-layers.png" fit="contain"/>
+    </face>
+    <face id="f_asset_pdf" type="pdf" title="格式规范（PDF 面）" x="1400" y="3100" width="520" height="760">
+      <pdf path="docs/assets/pdf/notree-spec.pdf" page="1"/>
+    </face>
+    <face id="f_asset_web" type="web" title="项目主页（静态网页面）" x="1980" y="3100" width="620" height="440">
+      <web url="https://github.com/yunqinglt/notree" snapshot="docs/assets/web/notree-github-preview.png"/>
     </face>
   </faces>
   <frames>
@@ -289,6 +317,7 @@ notree/
     <frame id="fr_app" title="应用实现与未决" x="1880" y="80" width="640" height="1560"/>
     <frame id="fr_source" title="源码锚点：实现验证格式" x="40" y="1860" width="2480" height="540"/>
     <frame id="fr_source_ui" title="源码锚点：工作台与 Git" x="40" y="2440" width="2480" height="540"/>
+    <frame id="fr_assets" title="多媒体元素与交互回归" x="40" y="3060" width="2600" height="900"/>
   </frames>
   <connectors>
     <connector id="c_vision_principles" type="arrow">
@@ -340,6 +369,21 @@ notree/
       <from face="f_src_xml"/>
       <to face="f_src_canvas"/>
       <label>应用读取</label>
+    </connector>
+    <connector id="c_assets_image" type="arrow">
+      <from face="f_asset_note"/>
+      <to face="f_asset_image"/>
+      <label>位图</label>
+    </connector>
+    <connector id="c_assets_pdf" type="arrow">
+      <from face="f_asset_note"/>
+      <to face="f_asset_pdf"/>
+      <label>PDF 页</label>
+    </connector>
+    <connector id="c_assets_web" type="arrow">
+      <from face="f_asset_note"/>
+      <to face="f_asset_web"/>
+      <label>静态快照</label>
     </connector>
   </connectors>
 </notebook>
