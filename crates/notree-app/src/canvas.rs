@@ -6,6 +6,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gdk::prelude::TextureExtManual;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{cairo, gdk, glib, graphene, pango};
@@ -43,7 +44,7 @@ mod imp {
         pub(crate) pointer: Cell<(f64, f64)>,
         pub(crate) needs_fit: Cell<bool>,
         pub(crate) dirty: Cell<bool>,
-        pub(crate) textures: RefCell<HashMap<String, gdk::Texture>>,
+        pub(crate) images: RefCell<HashMap<String, Rc<cairo::ImageSurface>>>,
         pub(crate) code_cache: RefCell<HashMap<String, String>>,
         pub(crate) selection_changed: RefCell<Option<SelectionHandler>>,
         pub(crate) dirty_changed: RefCell<Option<DirtyHandler>>,
@@ -142,20 +143,15 @@ mod imp {
             snapshot.scale(zoom as f32, zoom as f32);
 
             let cairo_bounds = scene_cairo_bounds(notebook);
-            draw_frames(
+            self.draw_scene(
                 snapshot,
                 notebook,
                 &context,
                 &palette,
+                zoom,
                 visible,
                 &cairo_bounds,
             );
-            draw_connectors(snapshot, notebook, &context, &palette, &cairo_bounds);
-            self.draw_faces(snapshot, notebook, &context, &palette, visible);
-
-            if let Some(face) = self.selected_face() {
-                draw_resize_handle(snapshot, face.rect, zoom, &palette);
-            }
 
             snapshot.restore();
 
@@ -172,9 +168,33 @@ mod imp {
             draw_hud(snapshot, &context, width, height, &status, &palette);
         }
 
-        fn draw_faces(
+        #[allow(clippy::too_many_arguments)]
+        fn draw_scene(
             &self,
             snapshot: &gtk::Snapshot,
+            notebook: &Notebook,
+            context: &pango::Context,
+            palette: &Palette,
+            zoom: f64,
+            visible: Rect,
+            cairo_bounds: &graphene::Rect,
+        ) {
+            // 全部场景内容 —— 图形、文本、图片 —— 进入同一个 Cairo 记录层，
+            // 保证它们在缩放/平移时共享完全一致的变换。
+            let cr = snapshot.append_cairo(cairo_bounds);
+
+            draw_frames(&cr, notebook, context, palette, visible);
+            draw_connectors(&cr, notebook, context, palette);
+            self.draw_faces(&cr, notebook, context, palette, visible);
+
+            if let Some(face) = self.selected_face() {
+                draw_resize_handle(&cr, face.rect, zoom, palette);
+            }
+        }
+
+        fn draw_faces(
+            &self,
+            cr: &cairo::Context,
             notebook: &Notebook,
             context: &pango::Context,
             palette: &Palette,
@@ -187,31 +207,30 @@ mod imp {
                 }
                 let is_selected = selected.as_deref() == Some(face.id.as_str());
 
-                {
-                    let cr = snapshot.append_cairo(&rect_to_graphene(face.rect));
-                    rounded_rect(&cr, face.rect, 12.0);
-                    set_color(&cr, &palette.card);
-                    let _ = cr.fill_preserve();
-                    cr.set_line_width(if is_selected { 3.0 } else { 1.4 });
-                    set_color(
-                        &cr,
-                        if is_selected {
-                            &palette.accent
-                        } else {
-                            &palette.card_border
-                        },
-                    );
-                    let _ = cr.stroke();
+                let _ = cr.save();
+                rounded_rect(cr, face.rect, 12.0);
+                set_color(cr, &palette.card);
+                let _ = cr.fill_preserve();
+                cr.set_line_width(if is_selected { 3.0 } else { 1.4 });
+                set_color(
+                    cr,
+                    if is_selected {
+                        &palette.accent
+                    } else {
+                        &palette.card_border
+                    },
+                );
+                let _ = cr.stroke();
 
-                    let separator_y = face.rect.y + 52.0;
-                    cr.move_to(face.rect.x + 16.0, separator_y);
-                    cr.line_to(face.rect.right() - 16.0, separator_y);
-                    cr.set_line_width(1.4);
-                    set_color(&cr, &palette.separator);
-                    let _ = cr.stroke();
-                }
+                let separator_y = face.rect.y + 52.0;
+                cr.move_to(face.rect.x + 16.0, separator_y);
+                cr.line_to(face.rect.right() - 16.0, separator_y);
+                cr.set_line_width(1.4);
+                set_color(cr, &palette.separator);
+                let _ = cr.stroke();
 
-                snapshot.push_clip(&rect_to_graphene(face.rect));
+                cr.rectangle(face.rect.x, face.rect.y, face.rect.width, face.rect.height);
+                cr.clip();
 
                 let type_text = type_label(face);
                 let type_layout = markdown::one_line_layout(
@@ -221,8 +240,8 @@ mod imp {
                     9.0,
                     false,
                 );
-                append_layout(
-                    snapshot,
+                show_layout(
+                    cr,
                     &type_layout,
                     face.rect.x + 16.0,
                     face.rect.y + 10.0,
@@ -236,8 +255,8 @@ mod imp {
                     12.0,
                     true,
                 );
-                append_layout(
-                    snapshot,
+                show_layout(
+                    cr,
                     &title_layout,
                     face.rect.x + 16.0,
                     face.rect.y + 27.0,
@@ -248,45 +267,43 @@ mod imp {
                 let body_y = face.rect.y + 60.0;
                 let body_width = face.rect.width - 32.0;
                 let body_height = face.rect.height - 76.0;
-                if body_width <= 1.0 || body_height <= 1.0 {
-                    snapshot.pop();
-                    continue;
-                }
 
-                match &face.kind {
-                    FaceKind::Note { markdown } => {
-                        let layout =
-                            markdown::note_layout(context, markdown, body_width, body_height);
-                        append_layout(snapshot, &layout, body_x, body_y, &palette.text);
-                    }
-                    FaceKind::Code {
-                        path, start, end, ..
-                    } => match self.code_text(path, *start, *end) {
-                        Ok(text) => {
+                if body_width > 1.0 && body_height > 1.0 {
+                    match &face.kind {
+                        FaceKind::Note { markdown } => {
                             let layout =
-                                markdown::code_layout(context, &text, body_width, body_height);
-                            append_layout(snapshot, &layout, body_x, body_y, &palette.code);
+                                markdown::note_layout(context, markdown, body_width, body_height);
+                            show_layout(cr, &layout, body_x, body_y, &palette.text);
                         }
-                        Err(message) => {
-                            let layout = markdown::plain_layout(
-                                context, &message, body_width, 10.0, false, false,
+                        FaceKind::Code {
+                            path, start, end, ..
+                        } => match self.code_text(path, *start, *end) {
+                            Ok(text) => {
+                                let layout =
+                                    markdown::code_layout(context, &text, body_width, body_height);
+                                show_layout(cr, &layout, body_x, body_y, &palette.code);
+                            }
+                            Err(message) => {
+                                let layout = markdown::plain_layout(
+                                    context, &message, body_width, 10.0, false, false,
+                                );
+                                show_layout(cr, &layout, body_x, body_y, &palette.error);
+                            }
+                        },
+                        FaceKind::Image { path, fit } => {
+                            self.draw_image(
+                                cr,
+                                context,
+                                path,
+                                *fit,
+                                Rect::new(body_x, body_y, body_width, body_height),
+                                palette,
                             );
-                            append_layout(snapshot, &layout, body_x, body_y, &palette.error);
                         }
-                    },
-                    FaceKind::Image { path, fit } => {
-                        self.draw_image(
-                            snapshot,
-                            context,
-                            path,
-                            *fit,
-                            Rect::new(body_x, body_y, body_width, body_height),
-                            palette,
-                        );
                     }
                 }
 
-                snapshot.pop();
+                let _ = cr.restore();
             }
         }
 
@@ -331,64 +348,83 @@ mod imp {
             Ok(text)
         }
 
+        fn image_surface(
+            &self,
+            path: &str,
+        ) -> std::result::Result<Rc<cairo::ImageSurface>, String> {
+            let root = self
+                .workspace_root
+                .borrow()
+                .clone()
+                .ok_or_else(|| "没有工作区根目录".to_string())?;
+            let full = paths::safe_join(&root, path).map_err(|error| error.to_string())?;
+            let key = full.to_string_lossy().into_owned();
+
+            if let Some(cached) = self.images.borrow().get(&key) {
+                return Ok(cached.clone());
+            }
+
+            let texture = gdk::Texture::from_filename(&full)
+                .map_err(|error| format!("无法加载图片 {path}：{error}"))?;
+            let width = texture.width().max(1);
+            let height = texture.height().max(1);
+            let stride = width as usize * 4;
+            let mut data = vec![0u8; stride * height as usize];
+            texture.download(&mut data, stride);
+
+            let surface = cairo::ImageSurface::create_for_data(
+                data,
+                cairo::Format::ARgb32,
+                width,
+                height,
+                stride as i32,
+            )
+            .map_err(|error| format!("无法创建图片表面 {path}：{error}"))?;
+
+            let surface = Rc::new(surface);
+            self.images.borrow_mut().insert(key, surface.clone());
+            Ok(surface)
+        }
+
         fn draw_image(
             &self,
-            snapshot: &gtk::Snapshot,
+            cr: &cairo::Context,
             context: &pango::Context,
             path: &str,
             fit: ImageFit,
             area: Rect,
             palette: &Palette,
         ) {
-            let Some(root) = self.workspace_root.borrow().clone() else {
-                return;
-            };
-            let Ok(full) = paths::safe_join(&root, path) else {
-                return;
-            };
-            let key = full.to_string_lossy().into_owned();
-
-            let mut texture = self.textures.borrow().get(&key).cloned();
-            if texture.is_none() {
-                match gdk::Texture::from_filename(&full) {
-                    Ok(loaded) => {
-                        self.textures.borrow_mut().insert(key, loaded.clone());
-                        texture = Some(loaded);
-                    }
-                    Err(error) => {
-                        let layout = markdown::plain_layout(
-                            context,
-                            &format!("无法加载图片 {path}：{error}"),
-                            area.width,
-                            10.0,
-                            false,
-                            false,
-                        );
-                        append_layout(snapshot, &layout, area.x, area.y, &palette.error);
-                        return;
-                    }
+            let surface = match self.image_surface(path) {
+                Ok(surface) => surface,
+                Err(message) => {
+                    let layout =
+                        markdown::plain_layout(context, &message, area.width, 10.0, false, false);
+                    show_layout(cr, &layout, area.x, area.y, &palette.error);
+                    return;
                 }
-            }
-
-            let Some(texture) = texture else {
-                return;
             };
-            let image_width = texture.width().max(1) as f64;
-            let image_height = texture.height().max(1) as f64;
+
+            let image_width = surface.width().max(1) as f64;
+            let image_height = surface.height().max(1) as f64;
             let scale = match fit {
                 ImageFit::Cover => (area.width / image_width).max(area.height / image_height),
-                ImageFit::Contain | ImageFit::Actual => {
-                    (area.width / image_width).min(area.height / image_height)
-                }
+                ImageFit::Contain => (area.width / image_width).min(area.height / image_height),
+                ImageFit::Actual => 1.0,
             };
             let width = image_width * scale;
             let height = image_height * scale;
             let x = area.x + (area.width - width) / 2.0;
             let y = area.y + (area.height - height) / 2.0;
-            snapshot.append_texture(
-                &texture,
-                &graphene::Rect::new(x as f32, y as f32, width as f32, height as f32),
-            );
+
+            let _ = cr.save();
+            cr.rectangle(area.x, area.y, area.width, area.height);
+            cr.clip();
+            cr.translate(x, y);
+            cr.scale(scale, scale);
+            let _ = cr.set_source_surface(surface.as_ref(), 0.0, 0.0);
+            let _ = cr.paint();
+            let _ = cr.restore();
         }
 
         fn fit_to_bounds(&self, width: f64, height: f64) {
@@ -443,7 +479,7 @@ impl NotreeCanvas {
         *imp.workspace_root.borrow_mut() = workspace_root;
         *imp.selected.borrow_mut() = None;
         *imp.drag.borrow_mut() = None;
-        imp.textures.borrow_mut().clear();
+        imp.images.borrow_mut().clear();
         imp.code_cache.borrow_mut().clear();
         imp.dirty.set(false);
         imp.needs_fit.set(true);
@@ -527,7 +563,7 @@ impl NotreeCanvas {
         *imp.notebook.borrow_mut() = Some(snapshot);
         *imp.selected.borrow_mut() = None;
         *imp.drag.borrow_mut() = None;
-        imp.textures.borrow_mut().clear();
+        imp.images.borrow_mut().clear();
         imp.code_cache.borrow_mut().clear();
         imp.mark_dirty();
         imp.notify_selection();
@@ -1094,39 +1130,31 @@ fn draw_grid(
 }
 
 fn draw_frames(
-    snapshot: &gtk::Snapshot,
+    cr: &cairo::Context,
     notebook: &Notebook,
     context: &pango::Context,
     palette: &Palette,
     visible: Rect,
-    cairo_bounds: &graphene::Rect,
 ) {
-    {
-        let cr = snapshot.append_cairo(cairo_bounds);
-        for frame in &notebook.frames {
-            if !rects_intersect(frame.rect, visible) {
-                continue;
-            }
-            let _ = cr.save();
-            rounded_rect(&cr, frame.rect, 14.0);
-            set_color(&cr, &palette.frame_fill);
-            let _ = cr.fill_preserve();
-            set_color(&cr, &palette.frame_border);
-            cr.set_line_width(1.5);
-            cr.set_dash(&[8.0, 5.0], 0.0);
-            let _ = cr.stroke();
-            let _ = cr.restore();
-        }
-    }
-
     for frame in &notebook.frames {
         if !rects_intersect(frame.rect, visible) {
             continue;
         }
+
+        let _ = cr.save();
+        rounded_rect(cr, frame.rect, 14.0);
+        set_color(cr, &palette.frame_fill);
+        let _ = cr.fill_preserve();
+        set_color(cr, &palette.frame_border);
+        cr.set_line_width(1.5);
+        cr.set_dash(&[8.0, 5.0], 0.0);
+        let _ = cr.stroke();
+        let _ = cr.restore();
+
         let layout =
             markdown::one_line_layout(context, &frame.title, frame.rect.width - 28.0, 10.5, true);
-        append_layout(
-            snapshot,
+        show_layout(
+            cr,
             &layout,
             frame.rect.x + 14.0,
             frame.rect.y + 10.0,
@@ -1136,56 +1164,52 @@ fn draw_frames(
 }
 
 fn draw_connectors(
-    snapshot: &gtk::Snapshot,
+    cr: &cairo::Context,
     notebook: &Notebook,
     context: &pango::Context,
     palette: &Palette,
-    cairo_bounds: &graphene::Rect,
 ) {
     let mut labels: Vec<(String, Point)> = Vec::new();
 
-    {
-        let cr = snapshot.append_cairo(cairo_bounds);
-        for connector in &notebook.connectors {
-            let Some(from) = notebook.face(&connector.from.face) else {
-                continue;
-            };
-            let Some(to) = notebook.face(&connector.to.face) else {
-                continue;
-            };
+    for connector in &notebook.connectors {
+        let Some(from) = notebook.face(&connector.from.face) else {
+            continue;
+        };
+        let Some(to) = notebook.face(&connector.to.face) else {
+            continue;
+        };
 
-            let start = border_point(from.rect, to.rect.center());
-            let end = border_point(to.rect, from.rect.center());
+        let start = border_point(from.rect, to.rect.center());
+        let end = border_point(to.rect, from.rect.center());
 
-            let _ = cr.save();
-            set_color(&cr, &palette.accent);
-            cr.set_line_width(2.2);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.move_to(start.x, start.y);
-            cr.line_to(end.x, end.y);
-            let _ = cr.stroke();
+        let _ = cr.save();
+        set_color(cr, &palette.accent);
+        cr.set_line_width(2.2);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.move_to(start.x, start.y);
+        cr.line_to(end.x, end.y);
+        let _ = cr.stroke();
 
-            if matches!(connector.kind, ConnectorKind::Arrow) {
-                let angle = (end.y - start.y).atan2(end.x - start.x);
-                let size = 9.0;
-                let (dir_x, dir_y) = (angle.cos(), angle.sin());
-                let (perp_x, perp_y) = (-angle.sin(), angle.cos());
-                let base_x = end.x - dir_x * size;
-                let base_y = end.y - dir_y * size;
-                let p1 = Point::new(base_x + perp_x * size * 0.45, base_y + perp_y * size * 0.45);
-                let p2 = Point::new(base_x - perp_x * size * 0.45, base_y - perp_y * size * 0.45);
-                cr.move_to(end.x, end.y);
-                cr.line_to(p1.x, p1.y);
-                cr.line_to(p2.x, p2.y);
-                cr.close_path();
-                let _ = cr.fill();
-            }
-            let _ = cr.restore();
+        if matches!(connector.kind, ConnectorKind::Arrow) {
+            let angle = (end.y - start.y).atan2(end.x - start.x);
+            let size = 9.0;
+            let (dir_x, dir_y) = (angle.cos(), angle.sin());
+            let (perp_x, perp_y) = (-angle.sin(), angle.cos());
+            let base_x = end.x - dir_x * size;
+            let base_y = end.y - dir_y * size;
+            let p1 = Point::new(base_x + perp_x * size * 0.45, base_y + perp_y * size * 0.45);
+            let p2 = Point::new(base_x - perp_x * size * 0.45, base_y - perp_y * size * 0.45);
+            cr.move_to(end.x, end.y);
+            cr.line_to(p1.x, p1.y);
+            cr.line_to(p2.x, p2.y);
+            cr.close_path();
+            let _ = cr.fill();
+        }
+        let _ = cr.restore();
 
-            if let Some(label) = &connector.label {
-                let midpoint = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
-                labels.push((label.clone(), midpoint));
-            }
+        if let Some(label) = &connector.label {
+            let midpoint = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
+            labels.push((label.clone(), midpoint));
         }
     }
 
@@ -1197,15 +1221,14 @@ fn draw_connectors(
         let x = midpoint.x - width / 2.0;
         let y = midpoint.y - height - 8.0;
 
-        {
-            let background = Rect::new(x - 7.0, y - 3.0, width + 14.0, height + 6.0);
-            let cr = snapshot.append_cairo(&rect_to_graphene(background));
-            rounded_rect(&cr, background, 8.0);
-            set_color(&cr, &palette.label_background);
-            let _ = cr.fill();
-        }
+        let background = Rect::new(x - 7.0, y - 3.0, width + 14.0, height + 6.0);
+        let _ = cr.save();
+        rounded_rect(cr, background, 8.0);
+        set_color(cr, &palette.label_background);
+        let _ = cr.fill();
+        let _ = cr.restore();
 
-        append_layout(snapshot, &layout, x, y, &palette.dim);
+        show_layout(cr, &layout, x, y, &palette.dim);
     }
 }
 
@@ -1264,7 +1287,7 @@ fn append_layout(
     snapshot.restore();
 }
 
-fn draw_resize_handle(snapshot: &gtk::Snapshot, face: Rect, zoom: f64, palette: &Palette) {
+fn draw_resize_handle(cr: &cairo::Context, face: Rect, zoom: f64, palette: &Palette) {
     let zoom = zoom.max(0.0001);
     let size = 10.0 / zoom;
     let inset = 3.0 / zoom;
@@ -1275,13 +1298,21 @@ fn draw_resize_handle(snapshot: &gtk::Snapshot, face: Rect, zoom: f64, palette: 
         size,
     );
 
-    let cr = snapshot.append_cairo(&rect_to_graphene(handle));
-    rounded_rect(&cr, handle, 2.5 / zoom);
-    set_color(&cr, &palette.accent);
+    rounded_rect(cr, handle, 2.5 / zoom);
+    set_color(cr, &palette.accent);
     let _ = cr.fill_preserve();
     cr.set_line_width(1.5 / zoom);
-    set_color(&cr, &palette.card);
+    set_color(cr, &palette.card);
     let _ = cr.stroke();
+}
+
+/// 在 Cairo 中绘制 Pango 布局，与图形共享同一个变换层。
+fn show_layout(cr: &cairo::Context, layout: &pango::Layout, x: f64, y: f64, color: &gdk::RGBA) {
+    let _ = cr.save();
+    cr.translate(x, y);
+    set_color(cr, color);
+    pangocairo::functions::show_layout(cr, layout);
+    let _ = cr.restore();
 }
 
 fn set_color(cr: &cairo::Context, color: &gdk::RGBA) {
@@ -1334,15 +1365,6 @@ fn border_point(rect: Rect, target: Point) -> Point {
 
 fn rects_intersect(a: Rect, b: Rect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
-}
-
-fn rect_to_graphene(rect: Rect) -> graphene::Rect {
-    graphene::Rect::new(
-        rect.x as f32,
-        rect.y as f32,
-        rect.width as f32,
-        rect.height as f32,
-    )
 }
 
 fn scene_cairo_bounds(notebook: &Notebook) -> graphene::Rect {
