@@ -83,7 +83,7 @@ scripts/run-default-theme.sh dark             # Adwaita Dark
 scripts/run-default-theme.sh light /path/repo # 指定工作区
 ```
 
-脚本会设置 `GSETTINGS_BACKEND=memory`、隔离 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` / `XDG_STATE_HOME`，并设置 `GTK_THEME` 与 `ADW_DEBUG_COLOR_SCHEME`，只使用内置 Adwaita 主题，不读取机器主题或桌面配色。
+脚本会设置 `GSETTINGS_BACKEND=memory`、隔离 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` / `XDG_STATE_HOME`，并**显式清除继承的 `GTK_THEME` / `GTK2_RC_FILES`**（避免绕过 Libadwaita 或命中旧版 GTK2/GTK3 主题），再通过 `ADW_DEBUG_COLOR_SCHEME=prefer-light|prefer-dark` 与隔离的 `gtk-4.0/settings.ini` 固定使用 Libadwaita 内置 Adwaita 样式和 Adwaita 图标主题。
 
 ![隔离的 Adwaita Light 主题](docs/assets/images/notree-default-light.png)
 
