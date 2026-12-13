@@ -13,6 +13,7 @@ use notree_core::model::{FORMAT_VERSION, Notebook};
 use notree_core::{FaceKind, Workspace, git, store, workspace};
 
 use crate::canvas::NotreeCanvas;
+use crate::find::{FindBar, FindItem};
 use crate::git_ui;
 use crate::inspector::Inspector;
 use crate::settings;
@@ -161,9 +162,42 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         });
     }
 
+    let find_bar = {
+        let provider_canvas = canvas.clone();
+        let jump_canvas = canvas.clone();
+        let close_canvas = canvas.clone();
+        FindBar::new(
+            move |query| {
+                let query = query.to_lowercase();
+                let Some(notebook) = provider_canvas.notebook() else {
+                    return Vec::new();
+                };
+                notebook
+                    .faces
+                    .iter()
+                    .filter(|face| face.title.to_lowercase().contains(&query))
+                    .take(20)
+                    .map(|face| FindItem {
+                        id: face.id.clone(),
+                        title: face.title.clone(),
+                        kind: face_type_label(&face.kind).to_string(),
+                    })
+                    .collect()
+            },
+            move |id| {
+                jump_canvas.focus_node(id);
+                jump_canvas.grab_focus();
+            },
+            move || {
+                close_canvas.grab_focus();
+            },
+        )
+    };
+
     let canvas_overlay = gtk::Overlay::new();
     canvas_overlay.set_child(Some(&canvas));
     canvas_overlay.add_overlay(inspector.widget());
+    canvas_overlay.add_overlay(find_bar.widget());
 
     let split = adw::OverlaySplitView::new();
     split.set_show_sidebar(true);
@@ -655,10 +689,16 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         let toast_overlay = toast_overlay.clone();
         let undo_action = undo_action.clone();
         let redo_action = redo_action.clone();
+        let find_bar = find_bar.clone();
         let key_controller = gtk::EventControllerKey::new();
         key_controller.connect_key_pressed(move |_, key, _keycode, state| {
             let control = state.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+
+            if control && key == gdk::Key::f {
+                find_bar.toggle();
+                return glib::Propagation::Stop;
+            }
 
             if !control {
                 if key == gdk::Key::Delete && canvas.has_focus() {
@@ -670,7 +710,9 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
                     return glib::Propagation::Stop;
                 }
                 if key == gdk::Key::Escape {
-                    if canvas.clear_selection() {
+                    if find_bar.is_open() {
+                        find_bar.close();
+                    } else if canvas.clear_selection() {
                         toast(&toast_overlay, "已取消选择");
                     }
                     return glib::Propagation::Stop;
@@ -728,17 +770,21 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
                 gdk::Key::c | gdk::Key::C if canvas.has_focus() => {
                     if let Some(count) = canvas.copy_code_selection() {
                         toast(&toast_overlay, format!("已复制 {count} 行源码"));
-                    } else if canvas.copy_selected() {
-                        toast(&toast_overlay, "已复制面的 XML 片段");
                     } else {
-                        toast(&toast_overlay, "没有可复制的选中项");
+                        let count = canvas.selected_face_count();
+                        if canvas.copy_selected() {
+                            toast(&toast_overlay, format!("已复制 {count} 个面的 XML 片段"));
+                        } else {
+                            toast(&toast_overlay, "没有可复制的选中项");
+                        }
                     }
                     glib::Propagation::Stop
                 }
                 gdk::Key::x | gdk::Key::X if canvas.has_focus() => {
+                    let count = canvas.selected_face_count();
                     if canvas.copy_selected() {
                         canvas.delete_selected();
-                        toast(&toast_overlay, "已剪切选中的面");
+                        toast(&toast_overlay, format!("已剪切 {count} 个面"));
                     } else {
                         toast(&toast_overlay, "没有选中的面");
                     }

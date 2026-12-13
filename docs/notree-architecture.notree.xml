@@ -214,15 +214,17 @@ docs/
 ```
 notree/
 ├── crates/notree-core   # 无 GTK：模型、XML、校验、存储、恢复、路径
-└── crates/notree-app    # GTK4 + Libadwaita：窗口、侧栏、画布、编辑器、设置
+└── crates/notree-app
+    ├── app.rs / find.rs / settings.rs
+    └── canvas/{mod,geometry,relationships,render,text}.rs
 ```
 
 - 二进制 `notree`；应用 ID `io.github.yunqinglt.Notree`。
-- 依赖：gtk4 0.11、libadwaita 0.9、roxmltree 0.21（只读解析）+ 手写稳定写出器、pulldown-cmark 0.13；sourceview5 与 poppler-rs 在编辑器 / PDF 阶段接入。
+- 依赖：gtk4 0.11、libadwaita 0.9、roxmltree 0.21（只读解析）+ 手写稳定写出器、pulldown-cmark 0.13；网页面使用 reqwest 的只读 HTML/CSS 抓取，不嵌入 Chromium/WebKit。
 - `notree-core` 不依赖 GTK，可在测试与未来 CLI 中复用；`notree-app` 只做呈现与交互。
 - 错误分层：core 返回可恢复错误；UI 负责提示，不以 panic 结束。
-- 工作台：侧栏分「文件」与「笔记本」两个视图；双击面打开右侧编辑检查器；Git 管理器负责状态与提交。
-- 交互：标题栏拖动移动面、正文拖动平移、空格/中键平移、Ctrl+Z 撤销、Ctrl+S 保存。
+- 工作台：侧栏分「文件」与「笔记本」两个视图；双击或 Enter 打开右侧检查器；Git 管理器负责状态与提交。
+- 交互：标题栏拖动移动面、Shift+拖动框选、Ctrl+F 查找、空格/中键平移、Ctrl+Z 撤销、Ctrl+S 保存。
 - 状态：单一 `Workspace` / `Notebook` 可变模型 + 内存快照撤销栈；UI 订阅变更并重绘。
 - 首版 UI 直接用 Rust 构建；Blueprint 留作后续可选，不阻塞。
 ]]></note>
@@ -280,7 +282,7 @@ notree/
       <code path="crates/notree-core/src/xml.rs" start="1" end="80" language="Rust"/>
     </face>
     <face id="f_src_canvas" type="code" title="画布引擎（源码面）" x="1680" y="1900" width="760" height="440">
-      <code path="crates/notree-app/src/canvas.rs" start="1" end="80" language="Rust"/>
+      <code path="crates/notree-app/src/canvas/mod.rs" start="1" end="80" language="Rust"/>
     </face>
     <face id="f_src_sidebar" type="code" title="侧栏工作台（源码面）" x="80" y="2480" width="760" height="440">
       <code path="crates/notree-app/src/sidebar.rs" start="1" end="80" language="Rust"/>
@@ -304,12 +306,14 @@ notree/
 本轮交互能力也在自举画布上验证：
 
 - 画布工具栏：添加笔记 / 源码 / 图片 / PDF / 网页 / 宏 / 区域 / 连线，删除选中项。
-- XML 片段剪贴板：Ctrl+C / X / V / D，粘贴时自动分配新 id 并落到视口中心。
+- XML 片段剪贴板：Ctrl+C / X / V / D；Shift+拖动框选多个面后复制，Ctrl+V 以鼠标位置为中心粘贴并重排坐标。
+- 查找：Ctrl+F 在标题栏下方垂下搜索框，输入标题时列出预选面，点击或回车直接跳转。
 - 源码面：显式语言选择（此处为 Rust）、固定行号栏与语法高亮；标题栏的复制按钮可复制整段源码或拖选的行。
 - 区域层级：检查器可勾选吸收面并设置区域标题；吸收动作会做一次网格平铺，之后可自由拖动，不会被持续自动排版。拖动区域标题/空白处会整体移动成员。
 - 区域标题可被引用：连线端点可以是区域；双击源码行号后也可以选择区域作为高亮引用目标。
 - 连线：箭头 / 直线 / 虚线箭头 / 虚线四种样式，标签可编辑；点击连线后双击打开检查器。
-- 宏面：命令只有在检查器打开“启用命令执行”后才能编辑；点击宏按钮时先展示完整命令并请求确认，再在仓库根目录运行。
+- 宏面：命令只有在检查器打开“启用命令执行”后才能编辑；未启用时仍预览多行脚本与 # 注释。点击宏按钮时先展示完整命令并请求确认，再在仓库根目录运行。
+- 网页：后台只抓取 HTML/CSS 并用轻量解析渲染颜色、背景、字体、字号、对齐和外部样式表，不引入 Chromium 或 WebKit。
 - 交互反馈：快捷键操作会弹出 Toast；窗口左上角提供撤销 / 重做按钮，无可撤销/重做时自动禁用。
 - 缩放：小缩放只画标题，大缩放逐元素渲染，不再残缺。
 - 行引用：源码面的锚点行会高亮，Ctrl+左键跳到引用材料；其他面标题栏的跳转按钮可回到对应源码行。
@@ -326,7 +330,7 @@ notree/
       <web url="https://example.com"/>
     </face>
     <face id="f_src_excerpt" type="code" title="源码摘录（相对行号）" x="80" y="3560" width="560" height="360">
-      <code path="crates/notree-app/src/canvas.rs" start="180" end="195" language="Rust" line_numbers="relative"/>
+      <code path="crates/notree-app/src/canvas/mod.rs" start="180" end="195" language="Rust" line_numbers="relative"/>
     </face>
     <face id="f_asset_macro" type="macro" title="宏：运行测试（宏面）" x="700" y="3620" width="560" height="240">
       <macro enabled="true"><![CDATA[cargo test --workspace]]></macro>

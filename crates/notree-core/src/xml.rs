@@ -163,6 +163,30 @@ pub fn face_fragment(face: &Face) -> Result<String> {
     Ok(output)
 }
 
+/// 把多个面写成 `<faces>` 容器片段，保留相对坐标，供框选复制使用。
+pub fn faces_fragment(faces: &[Face]) -> Result<String> {
+    if faces.is_empty() {
+        return Err(Error::Invalid("没有可复制的面".to_string()));
+    }
+    let probe = Notebook {
+        version: FORMAT_VERSION,
+        id: "fragment".to_string(),
+        title: "fragment".to_string(),
+        faces: faces.to_vec(),
+        frames: Vec::new(),
+        connectors: Vec::new(),
+    };
+    probe.validate()?;
+
+    let mut output = String::new();
+    output.push_str("<faces>\n");
+    for face in faces {
+        write_face(&mut output, face, "  ");
+    }
+    output.push_str("</faces>\n");
+    Ok(output)
+}
+
 /// 解析剪贴板中的面片段。同时接受 `<face>` 与包着若干面的 `<faces>` 容器。
 pub fn parse_face_fragment(text: &str) -> Result<Vec<Face>> {
     let document = Document::parse(text)?;

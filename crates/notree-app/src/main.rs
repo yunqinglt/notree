@@ -1,5 +1,6 @@
 mod app;
 mod canvas;
+mod find;
 mod git_ui;
 mod inspector;
 mod markdown;

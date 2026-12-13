@@ -345,8 +345,8 @@ impl Inspector {
             let push = push.clone();
             let body_view = body_view.clone();
             macro_switch.connect_active_notify(move |switch| {
+                // 关闭开关只禁止编辑，保留脚本的可读预览。
                 body_view.set_editable(switch.is_active());
-                body_view.set_sensitive(switch.is_active());
                 push();
             });
         }
@@ -525,16 +525,18 @@ impl Inspector {
             FaceKind::Macro { enabled, command } => {
                 self.is_macro.set(true);
                 self.kind_label.set_text("宏 · 命令按钮");
-                self.info_label
-                    .set_text("点击画布上的按钮执行命令；执行前会弹窗展示完整命令并请求确认。");
+                self.info_label.set_text(
+                    "支持多行脚本与 # 注释；未启用时仍可预览。点击画布上的按钮执行前会弹窗展示完整命令并请求确认。",
+                );
                 self.macro_switch.set_active(*enabled);
                 self.macro_row.set_visible(true);
-                self.body_label.set_text("命令（开启开关后可编辑）");
+                self.body_label
+                    .set_text("命令（开启开关后可编辑，关闭时只读预览）");
                 self.body_label.set_visible(true);
                 self.body_scroller.set_visible(true);
                 self.body_view.buffer().set_text(command);
                 self.body_view.set_editable(*enabled);
-                self.body_view.set_sensitive(*enabled);
+                self.body_view.set_sensitive(true);
             }
         }
     }

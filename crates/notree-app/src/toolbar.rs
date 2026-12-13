@@ -441,6 +441,12 @@ pub fn install_css() {
          .canvas-toolbar separator { \
              background: alpha(@window_fg_color, 0.12); \
          } \
+         .find-bar { \
+             background-color: alpha(@headerbar_bg_color, 0.97); \
+             border-bottom: 1px solid alpha(@window_fg_color, 0.10); \
+         } \
+         .find-bar list { background: transparent; } \
+         .find-bar button.find-selected { background-color: alpha(@accent_bg_color, 0.18); } \
          .inspector-language dropdown { min-height: 30px; }",
     );
     gtk::style_context_add_provider_for_display(

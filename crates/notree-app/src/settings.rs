@@ -182,6 +182,14 @@ fn update(settings: Settings) -> Result<(), String> {
     save(&settings)
 }
 
+fn font_label(family: &str, size: f32) -> String {
+    if size.fract() == 0.0 {
+        format!("{family} {}", size as i32)
+    } else {
+        format!("{family} {size}")
+    }
+}
+
 /// 标题栏右侧的“设置”窗口。
 pub fn present(parent: &gtk::Window, on_changed: Rc<dyn Fn()>) {
     let settings = current();
@@ -228,36 +236,56 @@ pub fn present(parent: &gtk::Window, on_changed: Rc<dyn Fn()>) {
     let font_row = adw::ActionRow::new();
     font_row.set_title("代码字体");
     font_row.set_subtitle("源码面使用的字体；更改后画布立即重排");
-    let font_button = gtk::FontDialogButton::new(None);
-    font_button.set_use_font(true);
-    font_button.set_use_size(true);
-    let mut font = pango::FontDescription::new();
-    font.set_family(&settings.code_font_family);
-    font.set_size((settings.code_font_size * pango::SCALE as f32) as i32);
-    font_button.set_font_desc(&font);
+    let font_button = gtk::Button::with_label(&font_label(
+        &settings.code_font_family,
+        settings.code_font_size,
+    ));
     font_button.set_valign(gtk::Align::Center);
+    font_button.set_tooltip_text(Some("选择代码字体与字号"));
     font_row.add_suffix(&font_button);
     {
         let on_changed = on_changed.clone();
-        font_button.connect_font_desc_notify(move |button| {
-            let Some(description) = button.font_desc() else {
-                return;
-            };
-            let family = description
-                .family()
-                .map(|family| family.to_string())
-                .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string());
-            let size = description.size() as f32 / pango::SCALE as f32;
-            if !(5.0..=32.0).contains(&size) {
-                return;
-            }
-            let mut settings = current();
-            settings.code_font_family = family;
-            settings.code_font_size = size;
-            if let Err(error) = update(settings) {
-                eprintln!("保存字体设置失败：{error}");
-            }
-            on_changed();
+        let window = window.clone();
+        font_button.connect_clicked(move |button| {
+            let mut initial = pango::FontDescription::new();
+            let settings = current();
+            initial.set_family(&settings.code_font_family);
+            initial.set_size((settings.code_font_size * pango::SCALE as f32) as i32);
+
+            let dialog = Rc::new(gtk::FontDialog::new());
+            let dialog_for_callback = dialog.clone();
+            let button = button.clone();
+            let on_changed = on_changed.clone();
+            dialog.choose_font(
+                Some(&window),
+                Some(&initial),
+                None::<&gtk::gio::Cancellable>,
+                move |result| {
+                    let _dialog = dialog_for_callback;
+                    let Ok(description) = result else {
+                        return;
+                    };
+                    let family = description
+                        .family()
+                        .map(|family| family.to_string())
+                        .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string());
+                    let size = description.size() as f32 / pango::SCALE as f32;
+                    if !(5.0..=32.0).contains(&size) {
+                        return;
+                    }
+                    let mut settings = current();
+                    settings.code_font_family = family;
+                    settings.code_font_size = size;
+                    button.set_label(&font_label(
+                        &settings.code_font_family,
+                        settings.code_font_size,
+                    ));
+                    if let Err(error) = update(settings) {
+                        eprintln!("保存字体设置失败：{error}");
+                    }
+                    on_changed();
+                },
+            );
         });
     }
     appearance.add(&font_row);

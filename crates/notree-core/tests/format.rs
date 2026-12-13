@@ -259,6 +259,17 @@ fn face_fragments_round_trip() {
 }
 
 #[test]
+fn multi_face_fragments_round_trip() {
+    let notebook = sample_notebook();
+    let faces = &notebook.faces[..3];
+    let fragment = xml::faces_fragment(faces).expect("serialize multi-face fragment");
+    assert!(fragment.starts_with("<faces>"), "{fragment}");
+    assert!(fragment.ends_with("</faces>\n"), "{fragment}");
+    let parsed = xml::parse_face_fragment(&fragment).expect("parse multi-face fragment");
+    assert_eq!(parsed, faces.to_vec());
+}
+
+#[test]
 fn rejects_unknown_fragment_root() {
     let error = xml::parse_face_fragment("<notebook/>").expect_err("must reject notebook");
     assert!(error.to_string().contains("face"), "{error}");

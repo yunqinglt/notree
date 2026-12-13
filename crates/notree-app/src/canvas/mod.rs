@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,6 +18,16 @@ use notree_core::{
 };
 
 use crate::{markdown, source, web};
+
+mod geometry;
+mod relationships;
+mod render;
+mod text;
+
+use self::geometry::*;
+use self::relationships::*;
+use self::render::*;
+use self::text::*;
 
 type SelectionHandler = Rc<dyn Fn(Option<SelectedNode>)>;
 type DirtyHandler = Rc<dyn Fn(bool)>;
@@ -113,6 +123,9 @@ pub(crate) enum DragMode {
         start_point: Point,
         anchor_line: u32,
     },
+    Marquee {
+        start: Point,
+    },
 }
 
 #[derive(Clone)]
@@ -132,19 +145,6 @@ pub(crate) struct CodeSlice {
 pub(crate) struct PendingConnector {
     from: String,
     anchor: Option<u32>,
-}
-
-#[derive(Clone)]
-pub(crate) struct LineRefInfo {
-    target_id: String,
-    tooltip: String,
-}
-
-#[derive(Clone)]
-pub(crate) struct SourceLinkInfo {
-    source_face: String,
-    path: String,
-    line: u32,
 }
 
 #[derive(Clone)]
@@ -170,47 +170,7 @@ enum FaceMedia {
     },
 }
 
-fn scene_rect_to_screen(rect: Rect, pan_x: f64, pan_y: f64, zoom: f64) -> graphene::Rect {
-    graphene::Rect::new(
-        (rect.x * zoom + pan_x) as f32,
-        (rect.y * zoom + pan_y) as f32,
-        (rect.width * zoom) as f32,
-        (rect.height * zoom) as f32,
-    )
-}
-
 /// 以 GSK 纹理节点绘制图片：缩放由 GPU 完成，不再逐帧在 CPU 上重采样。
-fn append_texture_with_fit(
-    snapshot: &gtk::Snapshot,
-    texture: &gdk::Texture,
-    fit: ImageFit,
-    area: Rect,
-    pan_x: f64,
-    pan_y: f64,
-    zoom: f64,
-) {
-    let image_width = texture.width().max(1) as f64;
-    let image_height = texture.height().max(1) as f64;
-    let scale = match fit {
-        ImageFit::Cover => (area.width / image_width).max(area.height / image_height),
-        ImageFit::Contain => (area.width / image_width).min(area.height / image_height),
-        ImageFit::Actual => 1.0,
-    };
-    let width = image_width * scale;
-    let height = image_height * scale;
-    let x = area.x + (area.width - width) / 2.0;
-    let y = area.y + (area.height - height) / 2.0;
-
-    let clip = scene_rect_to_screen(area, pan_x, pan_y, zoom);
-    if clip.width() <= 0.0 || clip.height() <= 0.0 {
-        return;
-    }
-    let bounds = scene_rect_to_screen(Rect::new(x, y, width, height), pan_x, pan_y, zoom);
-    snapshot.push_clip(&clip);
-    snapshot.append_texture(texture, &bounds);
-    snapshot.pop();
-}
-
 mod imp {
     use super::*;
 
@@ -222,8 +182,11 @@ mod imp {
         pub(crate) pan_y: Cell<f64>,
         pub(crate) zoom: Cell<f64>,
         pub(crate) selected: RefCell<Option<SceneSelection>>,
+        pub(crate) marquee_selected: RefCell<Vec<String>>,
+        pub(crate) marquee_rect: RefCell<Option<Rect>>,
         pub(crate) drag: RefCell<Option<DragState>>,
         pub(crate) pointer: Cell<(f64, f64)>,
+        pub(crate) pointer_valid: Cell<bool>,
         pub(crate) needs_fit: Cell<bool>,
         pub(crate) dirty: Cell<bool>,
         pub(crate) textures: RefCell<HashMap<String, gdk::Texture>>,
@@ -734,7 +697,7 @@ mod imp {
             );
 
             let status = format!(
-                "{}{} 个面 · {:.0}% · 拖动标题栏移动 · 双击/Enter 编辑 · 空格/中键平移 · Ctrl+Z 撤销 · Ctrl+S 保存",
+                "{}{} 个面 · {:.0}% · 拖动标题栏 · Shift 框选 · 双击/Enter 编辑 · Ctrl+F 查找 · 空格平移 · Ctrl+S 保存",
                 if self.dirty.get() {
                     "未保存 · "
                 } else {
@@ -788,6 +751,10 @@ mod imp {
                 snapshot, notebook, context, palette, cull, detailed, zoom, pan_x, pan_y, width,
                 height,
             );
+
+            if let Some(rect) = *self.marquee_rect.borrow() {
+                draw_marquee(snapshot, rect, pan_x, pan_y, zoom, width, height, palette);
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -806,15 +773,17 @@ mod imp {
             viewport_height: f64,
         ) {
             let selected = self.selected.borrow();
+            let marquee_selected = self.marquee_selected.borrow();
             let viewport = Rect::new(0.0, 0.0, viewport_width, viewport_height);
             for face in &notebook.faces {
                 if !rects_intersect(face.rect, visible) {
                     continue;
                 }
-                let is_selected = matches!(
+                let is_primary = matches!(
                     selected.as_ref(),
                     Some(SceneSelection::Face(id)) if id == &face.id
                 );
+                let is_selected = is_primary || marquee_selected.iter().any(|id| id == &face.id);
                 let line_refs = line_refs_for_face(notebook, &face.id);
                 let source_links = source_links_for_face(notebook, &face.id);
                 let has_jump = !source_links.is_empty();
@@ -962,7 +931,7 @@ mod imp {
 
                 let _ = cr.restore();
 
-                if is_selected {
+                if is_primary {
                     draw_resize_handle(cr, face.rect, zoom, palette);
                 }
                 let _ = cr.restore();
@@ -1336,47 +1305,7 @@ mod imp {
 
                     match fetch {
                         WebFetchState::Ready(page) => {
-                            set_color(cr, &palette.code_bg);
-                            cr.rectangle(
-                                page_area.x,
-                                page_area.y,
-                                page_area.width,
-                                page_area.height,
-                            );
-                            let _ = cr.fill();
-
-                            let title_layout = markdown::one_line_layout(
-                                context,
-                                &page.title,
-                                page_area.width - 24.0,
-                                12.0,
-                                true,
-                            );
-                            show_layout(
-                                cr,
-                                &title_layout,
-                                page_area.x + 12.0,
-                                page_area.y + 10.0,
-                                &palette.title,
-                            );
-
-                            if !page.text.is_empty() {
-                                let body_layout = markdown::plain_layout(
-                                    context,
-                                    &page.text,
-                                    page_area.width - 24.0,
-                                    10.0,
-                                    false,
-                                    false,
-                                );
-                                show_layout(
-                                    cr,
-                                    &body_layout,
-                                    page_area.x + 12.0,
-                                    page_area.y + 34.0,
-                                    &palette.text,
-                                );
-                            }
+                            draw_web_page(cr, context, page, page_area, palette);
                         }
                         WebFetchState::Loading => {
                             let hint = format!("正在获取网页…\n{url}");
@@ -1549,6 +1478,8 @@ impl NotreeCanvas {
         *imp.notebook.borrow_mut() = notebook;
         *imp.workspace_root.borrow_mut() = workspace_root;
         *imp.selected.borrow_mut() = None;
+        *imp.marquee_selected.borrow_mut() = Vec::new();
+        *imp.marquee_rect.borrow_mut() = None;
         *imp.drag.borrow_mut() = None;
         *imp.pending_connector.borrow_mut() = None;
         *imp.active_line.borrow_mut() = None;
@@ -1724,9 +1655,34 @@ impl NotreeCanvas {
         Some(id)
     }
 
+    fn faces_for_copy(&self) -> Vec<Face> {
+        let notebook = self.imp().notebook.borrow().clone();
+        let Some(notebook) = notebook else {
+            return Vec::new();
+        };
+        let marquee = self.imp().marquee_selected.borrow().clone();
+        if !marquee.is_empty() {
+            return notebook
+                .faces
+                .iter()
+                .filter(|face| marquee.iter().any(|id| id == &face.id))
+                .cloned()
+                .collect();
+        }
+        self.selected_face().into_iter().collect()
+    }
+
+    pub fn selected_face_count(&self) -> usize {
+        self.faces_for_copy().len()
+    }
+
     pub fn selected_face_fragment(&self) -> Option<String> {
-        self.selected_face()
-            .and_then(|face| xml::face_fragment(&face).ok())
+        let faces = self.faces_for_copy();
+        match faces.len() {
+            0 => None,
+            1 => xml::face_fragment(&faces[0]).ok(),
+            _ => xml::faces_fragment(&faces).ok(),
+        }
     }
 
     pub fn copy_selected(&self) -> bool {
@@ -1819,6 +1775,41 @@ impl NotreeCanvas {
     }
 
     pub fn delete_selected(&self) -> bool {
+        let marquee = self.imp().marquee_selected.borrow().clone();
+        if !marquee.is_empty() {
+            let notebook = self.imp().notebook.borrow().clone();
+            let Some(notebook) = notebook else {
+                return false;
+            };
+            if !notebook.faces.iter().any(|face| marquee.contains(&face.id)) {
+                return false;
+            }
+
+            self.push_undo_checkpoint();
+            if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut() {
+                notebook.faces.retain(|face| !marquee.contains(&face.id));
+                notebook.connectors.retain(|connector| {
+                    !marquee.contains(&connector.from.face) && !marquee.contains(&connector.to.face)
+                });
+                for frame in &mut notebook.frames {
+                    frame.members.retain(|member| !marquee.contains(member));
+                }
+            }
+
+            *self.imp().selected.borrow_mut() = None;
+            *self.imp().marquee_selected.borrow_mut() = Vec::new();
+            *self.imp().marquee_rect.borrow_mut() = None;
+            *self.imp().pending_connector.borrow_mut() = None;
+            *self.imp().active_line.borrow_mut() = None;
+            *self.imp().focused_line.borrow_mut() = None;
+            *self.imp().code_selection.borrow_mut() = None;
+            self.imp().highlight_cache.borrow_mut().clear();
+            self.imp().mark_dirty();
+            self.imp().notify_selection();
+            self.queue_draw();
+            return true;
+        }
+
         let Some(selection) = self.imp().selected.borrow().clone() else {
             return false;
         };
@@ -1875,57 +1866,107 @@ impl NotreeCanvas {
     }
 
     pub fn duplicate_selected(&self) -> Option<String> {
-        let face = self.selected_face()?;
-        let notebook = self.imp().notebook.borrow().clone()?;
-        let id = unique_id(&notebook, "f");
+        let faces = self.faces_for_copy();
+        if faces.is_empty() {
+            return None;
+        }
 
         self.push_undo_checkpoint();
+        let mut new_ids = Vec::new();
         if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut() {
-            let mut copy = face;
-            copy.id = id.clone();
-            copy.rect.x += 24.0;
-            copy.rect.y += 24.0;
-            notebook.faces.push(copy);
+            for mut face in faces {
+                let id = unique_id(notebook, "f");
+                face.id = id.clone();
+                face.rect.x += 24.0;
+                face.rect.y += 24.0;
+                notebook.faces.push(face);
+                new_ids.push(id);
+            }
         }
 
         self.imp().highlight_cache.borrow_mut().clear();
-        self.set_selected(Some(SceneSelection::Face(id.clone())));
+        if new_ids.len() == 1 {
+            self.set_selected(Some(SceneSelection::Face(new_ids[0].clone())));
+        } else {
+            *self.imp().selected.borrow_mut() = None;
+            *self.imp().marquee_selected.borrow_mut() = new_ids.clone();
+            *self.imp().marquee_rect.borrow_mut() = None;
+            self.imp().notify_selection();
+        }
         self.imp().mark_dirty();
         self.queue_draw();
-        Some(id)
+        new_ids.into_iter().next()
     }
 
-    /// 解析 XML 片段并在视口中心粘贴，返回粘贴的面数。
+    /// 解析 XML 片段并以鼠标位置为中心粘贴，返回粘贴的面数。
     pub fn paste_fragment(&self, fragment: &str) -> Result<usize, String> {
         let faces = xml::parse_face_fragment(fragment).map_err(|error| error.to_string())?;
-        let center = self.viewport_center();
         let notebook_probe = self.imp().notebook.borrow().clone();
         if notebook_probe.is_none() {
             return Err("还没有打开的笔记本".to_string());
         }
+        let (pointer_x, pointer_y) = self.imp().pointer.get();
+        let width = self.width() as f64;
+        let height = self.height() as f64;
+        let anchor = if self.imp().pointer_valid.get()
+            && width > 1.0
+            && height > 1.0
+            && pointer_x >= 0.0
+            && pointer_x <= width
+            && pointer_y >= 0.0
+            && pointer_y <= height
+        {
+            self.to_scene(pointer_x, pointer_y)
+        } else {
+            self.viewport_center()
+        };
+        let min_x = faces
+            .iter()
+            .map(|face| face.rect.x)
+            .fold(f64::INFINITY, f64::min);
+        let min_y = faces
+            .iter()
+            .map(|face| face.rect.y)
+            .fold(f64::INFINITY, f64::min);
+        let max_x = faces
+            .iter()
+            .map(|face| face.rect.right())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_y = faces
+            .iter()
+            .map(|face| face.rect.bottom())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let group_center = Point::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+        let dx = anchor.x - group_center.x;
+        let dy = anchor.y - group_center.y;
 
         self.push_undo_checkpoint();
-        let mut first_id = None;
+        let mut new_ids = Vec::new();
         let pasted = faces.len();
         if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut() {
-            for (index, mut face) in faces.into_iter().enumerate() {
+            for mut face in faces {
                 let id = unique_id(notebook, "f");
                 face.id = id.clone();
-                face.rect.x = center.x - face.rect.width / 2.0 + (index as f64 + 1.0) * 28.0;
-                face.rect.y = center.y - face.rect.height / 2.0 + (index as f64 + 1.0) * 28.0;
+                face.rect.x += dx;
+                face.rect.y += dy;
                 notebook.faces.push(face);
-                if first_id.is_none() {
-                    first_id = Some(id);
-                }
+                new_ids.push(id);
             }
         }
 
-        if let Some(id) = first_id {
+        if !new_ids.is_empty() {
             self.imp().highlight_cache.borrow_mut().clear();
-            self.set_selected(Some(SceneSelection::Face(id)));
+            if new_ids.len() == 1 {
+                self.set_selected(Some(SceneSelection::Face(new_ids[0].clone())));
+            } else {
+                *self.imp().selected.borrow_mut() = None;
+                *self.imp().marquee_selected.borrow_mut() = new_ids;
+                *self.imp().marquee_rect.borrow_mut() = None;
+                self.imp().notify_selection();
+            }
             self.imp().mark_dirty();
             self.queue_draw();
-            self.notify_status(&format!("已粘贴 {pasted} 个面"));
+            self.notify_status(&format!("已粘贴 {pasted} 个面到鼠标位置"));
         }
         Ok(pasted)
     }
@@ -2179,6 +2220,7 @@ impl NotreeCanvas {
 
     pub fn clear_selection(&self) -> bool {
         let had_selection = self.imp().selected.borrow().is_some()
+            || !self.imp().marquee_selected.borrow().is_empty()
             || self.imp().pending_connector.borrow().is_some()
             || self.imp().focused_line.borrow().is_some()
             || self.imp().code_selection.borrow().is_some();
@@ -2274,6 +2316,8 @@ impl NotreeCanvas {
 
         *imp.notebook.borrow_mut() = Some(snapshot);
         *imp.selected.borrow_mut() = None;
+        *imp.marquee_selected.borrow_mut() = Vec::new();
+        *imp.marquee_rect.borrow_mut() = None;
         *imp.drag.borrow_mut() = None;
         *imp.pending_connector.borrow_mut() = None;
         *imp.active_line.borrow_mut() = None;
@@ -2518,7 +2562,9 @@ impl NotreeCanvas {
         let drag = gtk::GestureDrag::new();
         drag.set_button(1);
         let this = self.clone();
-        drag.connect_drag_begin(move |_, x, y| this.begin_drag(x, y));
+        drag.connect_drag_begin(move |gesture, x, y| {
+            this.begin_drag(x, y, gesture.current_event_state());
+        });
         let this = self.clone();
         drag.connect_drag_update(move |_, offset_x, offset_y| {
             this.update_drag(offset_x, offset_y);
@@ -2571,6 +2617,7 @@ impl NotreeCanvas {
         let this = self.clone();
         motion.connect_motion(move |_, x, y| {
             this.imp().pointer.set((x, y));
+            this.imp().pointer_valid.set(true);
             this.update_cursor(x, y);
         });
         self.add_controller(motion);
@@ -2604,8 +2651,30 @@ impl NotreeCanvas {
         self.add_controller(scroll);
     }
 
+    fn clear_marquee_selection(&self) -> bool {
+        let imp = self.imp();
+        let had = {
+            let mut marquee = imp.marquee_selected.borrow_mut();
+            let had = !marquee.is_empty();
+            marquee.clear();
+            had
+        };
+        let had_rect = imp.marquee_rect.borrow_mut().take().is_some();
+        if had || had_rect {
+            self.queue_draw();
+        }
+        had
+    }
+
     fn set_selected(&self, selection: Option<SceneSelection>) {
         let imp = self.imp();
+        let had_marquee = {
+            let mut marquee = imp.marquee_selected.borrow_mut();
+            let had = !marquee.is_empty();
+            marquee.clear();
+            had
+        };
+        *imp.marquee_rect.borrow_mut() = None;
         let changed = {
             let current = imp.selected.borrow();
             current.as_ref() != selection.as_ref()
@@ -2613,6 +2682,8 @@ impl NotreeCanvas {
         if changed {
             *imp.selected.borrow_mut() = selection;
             imp.notify_selection();
+            self.queue_draw();
+        } else if had_marquee {
             self.queue_draw();
         }
     }
@@ -2622,9 +2693,12 @@ impl NotreeCanvas {
         if self.imp().space_pressed.get() {
             return;
         }
+        self.imp().pointer.set((x, y));
+        self.imp().pointer_valid.set(true);
 
         let point = self.to_scene(x, y);
         let control = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
 
         let pending = self.imp().pending_connector.borrow().clone();
         if let Some(source) = pending {
@@ -2644,6 +2718,13 @@ impl NotreeCanvas {
             }
             return;
         }
+
+        // Shift+拖动从按下位置开始框选；不在此处改动单选状态。
+        if shift {
+            return;
+        }
+
+        self.clear_marquee_selection();
 
         if let Some(link) = self.imp().source_link_button_at(point) {
             self.jump_to_source_link(&link);
@@ -2804,7 +2885,7 @@ impl NotreeCanvas {
         });
     }
 
-    fn begin_drag(&self, x: f64, y: f64) {
+    fn begin_drag(&self, x: f64, y: f64, state: gdk::ModifierType) {
         self.grab_focus();
 
         if self.imp().space_pressed.get() {
@@ -2814,6 +2895,16 @@ impl NotreeCanvas {
 
         let point = self.to_scene(x, y);
         let imp = self.imp();
+
+        if state.contains(gdk::ModifierType::SHIFT_MASK) {
+            self.set_selected(None);
+            *imp.marquee_rect.borrow_mut() = Some(Rect::new(point.x, point.y, 0.0, 0.0));
+            *imp.drag.borrow_mut() = Some(DragState {
+                mode: DragMode::Marquee { start: point },
+            });
+            self.queue_draw();
+            return;
+        }
 
         if let Some((id, origin)) = self.resize_handle_at(point) {
             self.push_undo_checkpoint();
@@ -3032,13 +3123,56 @@ impl NotreeCanvas {
                     });
                 }
             }
+            DragMode::Marquee { start } => {
+                let zoom = imp.zoom.get().max(0.0001);
+                let current = Point::new(start.x + offset_x / zoom, start.y + offset_y / zoom);
+                let left = start.x.min(current.x);
+                let top = start.y.min(current.y);
+                let rect = Rect::new(
+                    left,
+                    top,
+                    (start.x - current.x).abs(),
+                    (start.y - current.y).abs(),
+                );
+                *imp.marquee_rect.borrow_mut() = Some(rect);
+                let selected: Vec<String> = imp
+                    .notebook
+                    .borrow()
+                    .as_ref()
+                    .map(|notebook| {
+                        notebook
+                            .faces
+                            .iter()
+                            .filter(|face| rects_intersect(face.rect, rect))
+                            .map(|face| face.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                *imp.marquee_selected.borrow_mut() = selected;
+            }
         }
 
         self.queue_draw();
     }
 
     fn end_drag(&self) {
-        *self.imp().drag.borrow_mut() = None;
+        let imp = self.imp();
+        let was_marquee = matches!(
+            imp.drag.borrow().as_ref().map(|drag| &drag.mode),
+            Some(DragMode::Marquee { .. })
+        );
+        *imp.drag.borrow_mut() = None;
+        if was_marquee {
+            *imp.marquee_rect.borrow_mut() = None;
+            let count = imp.marquee_selected.borrow().len();
+            if count == 0 {
+                self.notify_status("框选未命中任何面");
+            } else {
+                self.notify_status(&format!(
+                    "已框选 {count} 个面；Ctrl+C 复制，Ctrl+V 粘贴到鼠标位置"
+                ));
+            }
+        }
         self.queue_draw();
     }
 
@@ -3136,872 +3270,4 @@ impl Default for NotreeCanvas {
     fn default() -> Self {
         Self::new()
     }
-}
-
-struct Palette {
-    dark: bool,
-    background: gdk::RGBA,
-    grid: gdk::RGBA,
-    frame_fill: gdk::RGBA,
-    frame_border: gdk::RGBA,
-    frame_text: gdk::RGBA,
-    card: gdk::RGBA,
-    card_border: gdk::RGBA,
-    separator: gdk::RGBA,
-    title: gdk::RGBA,
-    text: gdk::RGBA,
-    dim: gdk::RGBA,
-    accent: gdk::RGBA,
-    code: gdk::RGBA,
-    code_bg: gdk::RGBA,
-    code_gutter: gdk::RGBA,
-    code_gutter_text: gdk::RGBA,
-    code_border: gdk::RGBA,
-    error: gdk::RGBA,
-    label_background: gdk::RGBA,
-    hud_background: gdk::RGBA,
-}
-
-impl Palette {
-    fn current() -> Self {
-        if adw::StyleManager::default().is_dark() {
-            Self {
-                dark: true,
-                background: gdk::RGBA::new(0.118, 0.118, 0.125, 1.0),
-                grid: gdk::RGBA::new(1.0, 1.0, 1.0, 0.055),
-                frame_fill: gdk::RGBA::new(1.0, 1.0, 1.0, 0.025),
-                frame_border: gdk::RGBA::new(1.0, 1.0, 1.0, 0.14),
-                frame_text: gdk::RGBA::new(1.0, 1.0, 1.0, 0.55),
-                card: gdk::RGBA::new(0.165, 0.165, 0.175, 1.0),
-                card_border: gdk::RGBA::new(1.0, 1.0, 1.0, 0.12),
-                separator: gdk::RGBA::new(1.0, 1.0, 1.0, 0.08),
-                title: gdk::RGBA::new(0.96, 0.96, 0.97, 1.0),
-                text: gdk::RGBA::new(0.88, 0.88, 0.9, 1.0),
-                dim: gdk::RGBA::new(1.0, 1.0, 1.0, 0.55),
-                accent: gdk::RGBA::new(0.47, 0.68, 0.93, 1.0),
-                code: gdk::RGBA::new(0.82, 0.85, 0.88, 1.0),
-                code_bg: gdk::RGBA::new(0.105, 0.108, 0.122, 1.0),
-                code_gutter: gdk::RGBA::new(0.088, 0.09, 0.103, 1.0),
-                code_gutter_text: gdk::RGBA::new(1.0, 1.0, 1.0, 0.32),
-                code_border: gdk::RGBA::new(1.0, 1.0, 1.0, 0.07),
-                error: gdk::RGBA::new(0.95, 0.55, 0.5, 1.0),
-                label_background: gdk::RGBA::new(0.12, 0.12, 0.13, 0.94),
-                hud_background: gdk::RGBA::new(0.08, 0.08, 0.09, 0.82),
-            }
-        } else {
-            Self {
-                dark: false,
-                background: gdk::RGBA::new(0.965, 0.96, 0.95, 1.0),
-                grid: gdk::RGBA::new(0.0, 0.0, 0.0, 0.06),
-                frame_fill: gdk::RGBA::new(0.0, 0.0, 0.0, 0.018),
-                frame_border: gdk::RGBA::new(0.0, 0.0, 0.0, 0.13),
-                frame_text: gdk::RGBA::new(0.0, 0.0, 0.0, 0.5),
-                card: gdk::RGBA::new(1.0, 1.0, 1.0, 1.0),
-                card_border: gdk::RGBA::new(0.0, 0.0, 0.0, 0.10),
-                separator: gdk::RGBA::new(0.0, 0.0, 0.0, 0.07),
-                title: gdk::RGBA::new(0.10, 0.10, 0.11, 1.0),
-                text: gdk::RGBA::new(0.17, 0.17, 0.18, 1.0),
-                dim: gdk::RGBA::new(0.0, 0.0, 0.0, 0.52),
-                accent: gdk::RGBA::new(0.21, 0.52, 0.89, 1.0),
-                code: gdk::RGBA::new(0.20, 0.20, 0.22, 1.0),
-                code_bg: gdk::RGBA::new(0.975, 0.976, 0.982, 1.0),
-                code_gutter: gdk::RGBA::new(0.945, 0.948, 0.958, 1.0),
-                code_gutter_text: gdk::RGBA::new(0.0, 0.0, 0.0, 0.34),
-                code_border: gdk::RGBA::new(0.0, 0.0, 0.0, 0.07),
-                error: gdk::RGBA::new(0.76, 0.18, 0.14, 1.0),
-                label_background: gdk::RGBA::new(0.98, 0.98, 0.97, 0.96),
-                hud_background: gdk::RGBA::new(1.0, 1.0, 1.0, 0.85),
-            }
-        }
-    }
-}
-
-fn draw_empty(
-    snapshot: &gtk::Snapshot,
-    context: &pango::Context,
-    width: f64,
-    height: f64,
-    palette: &Palette,
-) {
-    let title = markdown::plain_layout(context, "Notree", width - 64.0, 26.0, true, true);
-    let hint = markdown::plain_layout(
-        context,
-        "从左侧文件树打开一个 .notree.xml 笔记本。",
-        width - 120.0,
-        11.5,
-        false,
-        true,
-    );
-
-    append_layout(snapshot, &title, 32.0, height / 2.0 - 72.0, &palette.title);
-    append_layout(snapshot, &hint, 60.0, height / 2.0 - 18.0, &palette.dim);
-}
-
-fn draw_grid(
-    snapshot: &gtk::Snapshot,
-    width: f64,
-    height: f64,
-    zoom: f64,
-    pan_x: f64,
-    pan_y: f64,
-    palette: &Palette,
-) {
-    let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
-    set_color(&cr, &palette.grid);
-
-    let mut step = 100.0;
-    while step * zoom < 24.0 {
-        step *= 2.0;
-    }
-    while step * zoom > 160.0 {
-        step /= 2.0;
-    }
-
-    let left = -pan_x / zoom;
-    let top = -pan_y / zoom;
-    let right = (width - pan_x) / zoom;
-    let bottom = (height - pan_y) / zoom;
-    let start_x = (left / step).floor() * step;
-    let start_y = (top / step).floor() * step;
-
-    let mut x = start_x;
-    while x <= right {
-        let screen_x = x * zoom + pan_x;
-        let mut y = start_y;
-        while y <= bottom {
-            let screen_y = y * zoom + pan_y;
-            cr.rectangle(screen_x - 1.0, screen_y - 1.0, 2.0, 2.0);
-            y += step;
-        }
-        x += step;
-    }
-    let _ = cr.fill();
-}
-
-fn draw_frames(
-    cr: &cairo::Context,
-    notebook: &Notebook,
-    context: &pango::Context,
-    palette: &Palette,
-    visible: Rect,
-    selected: Option<&SceneSelection>,
-) {
-    for frame in &notebook.frames {
-        if !rects_intersect(frame.rect, visible) {
-            continue;
-        }
-        let is_selected = matches!(
-            selected,
-            Some(SceneSelection::Frame(id)) if id == &frame.id
-        );
-
-        let _ = cr.save();
-        rounded_rect(cr, frame.rect, 14.0);
-        set_color(
-            cr,
-            &if is_selected {
-                with_alpha(&palette.accent, 0.09)
-            } else {
-                palette.frame_fill
-            },
-        );
-        let _ = cr.fill_preserve();
-        set_color(
-            cr,
-            if is_selected {
-                &palette.accent
-            } else {
-                &palette.frame_border
-            },
-        );
-        cr.set_line_width(if is_selected { 2.5 } else { 1.5 });
-        cr.set_dash(&[8.0, 5.0], 0.0);
-        let _ = cr.stroke();
-        let _ = cr.restore();
-
-        let title = if frame.members.is_empty() {
-            frame.title.clone()
-        } else {
-            format!("{} · 吸收 {} 个节点", frame.title, frame.members.len())
-        };
-        let layout =
-            markdown::one_line_layout(context, &title, frame.rect.width - 28.0, 10.5, true);
-        show_layout(
-            cr,
-            &layout,
-            frame.rect.x + 14.0,
-            frame.rect.y + 10.0,
-            if is_selected {
-                &palette.accent
-            } else {
-                &palette.frame_text
-            },
-        );
-    }
-}
-
-fn draw_connectors(
-    cr: &cairo::Context,
-    notebook: &Notebook,
-    context: &pango::Context,
-    palette: &Palette,
-    visible: Rect,
-    detailed: bool,
-    selected: Option<&SceneSelection>,
-) {
-    for connector in &notebook.connectors {
-        let Some(from_rect) = notebook.node_rect(&connector.from.face) else {
-            continue;
-        };
-        let Some(to_rect) = notebook.node_rect(&connector.to.face) else {
-            continue;
-        };
-
-        let start = border_point(from_rect, to_rect.center());
-        let end = border_point(to_rect, from_rect.center());
-        let label = detailed.then_some(connector.label.as_deref()).flatten();
-        let bounds = line_bounds(start, end, if label.is_some() { 180.0 } else { 32.0 });
-        if !rects_intersect(bounds, visible) {
-            continue;
-        }
-        let is_selected = matches!(
-            selected,
-            Some(SceneSelection::Connector(id)) if id == &connector.id
-        );
-
-        let _ = cr.save();
-        if is_selected {
-            set_color(cr, &with_alpha(&palette.accent, 0.24));
-            cr.set_line_width(7.0);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.move_to(start.x, start.y);
-            cr.line_to(end.x, end.y);
-            let _ = cr.stroke();
-        }
-
-        set_color(cr, &palette.accent);
-        cr.set_line_width(if is_selected { 3.0 } else { 2.2 });
-        cr.set_line_cap(cairo::LineCap::Round);
-        if connector.kind.is_dashed() {
-            cr.set_dash(&[10.0, 7.0], 0.0);
-        } else {
-            cr.set_dash(&[], 0.0);
-        }
-        cr.move_to(start.x, start.y);
-        cr.line_to(end.x, end.y);
-        let _ = cr.stroke();
-        cr.set_dash(&[], 0.0);
-
-        if connector.kind.has_arrow() {
-            let angle = (end.y - start.y).atan2(end.x - start.x);
-            let size = 9.0;
-            let (dir_x, dir_y) = (angle.cos(), angle.sin());
-            let (perp_x, perp_y) = (-angle.sin(), angle.cos());
-            let base_x = end.x - dir_x * size;
-            let base_y = end.y - dir_y * size;
-            let p1 = Point::new(base_x + perp_x * size * 0.45, base_y + perp_y * size * 0.45);
-            let p2 = Point::new(base_x - perp_x * size * 0.45, base_y - perp_y * size * 0.45);
-            cr.move_to(end.x, end.y);
-            cr.line_to(p1.x, p1.y);
-            cr.line_to(p2.x, p2.y);
-            cr.close_path();
-            let _ = cr.fill();
-        }
-        let _ = cr.restore();
-
-        if let Some(label) = label {
-            let layout = markdown::one_line_layout(context, label, 260.0, 9.5, false);
-            let (pixel_width, pixel_height) = layout.pixel_size();
-            let width = pixel_width as f64;
-            let height = pixel_height as f64;
-            let midpoint = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
-            let x = midpoint.x - width / 2.0;
-            let y = midpoint.y - height - 8.0;
-
-            let background = Rect::new(x - 7.0, y - 3.0, width + 14.0, height + 6.0);
-            let _ = cr.save();
-            rounded_rect(cr, background, 8.0);
-            set_color(cr, &palette.label_background);
-            let _ = cr.fill();
-            let _ = cr.restore();
-
-            show_layout(cr, &layout, x, y, &palette.dim);
-        }
-    }
-}
-
-fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let right = a.right().min(b.right());
-    let bottom = a.bottom().min(b.bottom());
-    (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
-}
-
-fn expand_rect(rect: Rect, margin: f64) -> Rect {
-    Rect::new(
-        rect.x - margin,
-        rect.y - margin,
-        rect.width + margin * 2.0,
-        rect.height + margin * 2.0,
-    )
-}
-
-fn line_bounds(start: Point, end: Point, margin: f64) -> Rect {
-    let x = start.x.min(end.x) - margin;
-    let y = start.y.min(end.y) - margin;
-    let width = (start.x - end.x).abs() + margin * 2.0;
-    let height = (start.y - end.y).abs() + margin * 2.0;
-    Rect::new(x, y, width, height)
-}
-
-fn draw_hud(
-    snapshot: &gtk::Snapshot,
-    context: &pango::Context,
-    width: f64,
-    height: f64,
-    status: &str,
-    palette: &Palette,
-) {
-    let pill_width = (width - 28.0).clamp(260.0, 680.0);
-    let layout = markdown::one_line_layout(context, status, pill_width - 24.0, 9.5, false);
-    let pill_height = 30.0;
-    let x = 14.0;
-    let y = height - pill_height - 14.0;
-    let pill = Rect::new(x, y, pill_width, pill_height);
-
-    {
-        let cr = snapshot.append_cairo(&graphene::Rect::new(
-            x as f32,
-            y as f32,
-            pill_width as f32,
-            pill_height as f32,
-        ));
-        rounded_rect(&cr, pill, 8.0);
-        set_color(&cr, &palette.hud_background);
-        let _ = cr.fill();
-    }
-
-    append_layout(snapshot, &layout, x + 12.0, y + 7.0, &palette.dim);
-}
-
-fn type_label(face: &Face) -> String {
-    match &face.kind {
-        FaceKind::Note { .. } => "笔记 · Markdown".to_string(),
-        FaceKind::Code {
-            start,
-            end,
-            language,
-            ..
-        } => {
-            let language = language.as_deref().unwrap_or("自动检测");
-            match (start, end) {
-                (Some(start), Some(end)) => format!("源码 · {language} · L{start}–{end}"),
-                (Some(start), None) => format!("源码 · {language} · 从第 {start} 行"),
-                _ => format!("源码 · {language}"),
-            }
-        }
-        FaceKind::Image { .. } => "图片".to_string(),
-        FaceKind::Pdf { page, .. } => format!("PDF · 第 {page} 页"),
-        FaceKind::Web { .. } => "网页 · 直连抓取".to_string(),
-        FaceKind::Macro { enabled, .. } => {
-            if *enabled {
-                "宏 · 命令按钮".to_string()
-            } else {
-                "宏 · 未启用".to_string()
-            }
-        }
-    }
-}
-
-fn line_refs_for_face(notebook: &Notebook, face_id: &str) -> HashMap<u32, LineRefInfo> {
-    let mut refs = HashMap::new();
-    for connector in &notebook.connectors {
-        let endpoints = [&connector.from, &connector.to];
-        for (index, endpoint) in endpoints.iter().enumerate() {
-            if endpoint.face != face_id {
-                continue;
-            }
-            let other = endpoints[1 - index];
-            let Some(Anchor::Line(line)) = endpoint.anchor else {
-                continue;
-            };
-            let Some(title) = notebook.node_title(&other.face) else {
-                continue;
-            };
-            if other.face == face_id {
-                continue;
-            }
-            refs.entry(line).or_insert_with(|| LineRefInfo {
-                target_id: other.face.clone(),
-                tooltip: format!("此行参考了{title}"),
-            });
-        }
-    }
-    refs
-}
-
-fn source_links_for_face(notebook: &Notebook, face_id: &str) -> Vec<SourceLinkInfo> {
-    let Some(face) = notebook.face(face_id) else {
-        return Vec::new();
-    };
-    if matches!(face.kind, FaceKind::Code { .. }) {
-        return Vec::new();
-    }
-
-    let mut links: Vec<SourceLinkInfo> = Vec::new();
-    for connector in &notebook.connectors {
-        let endpoints = [&connector.from, &connector.to];
-        for (index, endpoint) in endpoints.iter().enumerate() {
-            if endpoint.face != face_id {
-                continue;
-            }
-            let other = endpoints[1 - index];
-            let Some(other_face) = notebook.face(&other.face) else {
-                continue;
-            };
-            let FaceKind::Code { path, .. } = &other_face.kind else {
-                continue;
-            };
-            let Some(Anchor::Line(line)) = other.anchor else {
-                continue;
-            };
-            if !links
-                .iter()
-                .any(|link| link.source_face == other_face.id && link.line == line)
-            {
-                links.push(SourceLinkInfo {
-                    source_face: other_face.id.clone(),
-                    path: path.clone(),
-                    line,
-                });
-            }
-        }
-    }
-    links
-}
-
-fn jump_button_rect(face: &Face) -> Rect {
-    Rect::new(face.rect.right() - 38.0, face.rect.y + 15.0, 24.0, 24.0)
-}
-
-fn code_copy_button_rect(face: &Face) -> Rect {
-    Rect::new(face.rect.right() - 38.0, face.rect.y + 15.0, 24.0, 24.0)
-}
-
-fn code_body_rect(face: &Face) -> Rect {
-    Rect::new(
-        face.rect.x + 16.0,
-        face.rect.y + 60.0,
-        face.rect.width - 32.0,
-        face.rect.height - 76.0,
-    )
-}
-
-fn macro_button_rect(face: &Face) -> Rect {
-    code_body_rect(face)
-}
-
-fn code_gutter_width(
-    context: &pango::Context,
-    font: &pango::FontDescription,
-    slice: &CodeSlice,
-    line_numbers: LineNumberMode,
-) -> Option<f64> {
-    let line_count = slice.text.lines().count().max(1);
-    let last_number = match line_numbers {
-        LineNumberMode::Absolute => slice.first_line as usize + line_count.saturating_sub(1),
-        LineNumberMode::Relative => line_count,
-    };
-    let digits = last_number.max(1).to_string().len().max(3);
-    let layout = mono_layout(context, "0", font);
-    let digit_width = layout.pixel_size().0 as f64;
-    (digit_width > 0.0).then(|| (digit_width * digits as f64 + 20.0).clamp(46.0, 110.0))
-}
-
-fn connector_geometry(notebook: &Notebook, connector: &Connector) -> Option<(Point, Point)> {
-    let from = notebook.node_rect(&connector.from.face)?;
-    let to = notebook.node_rect(&connector.to.face)?;
-    Some((
-        border_point(from, to.center()),
-        border_point(to, from.center()),
-    ))
-}
-
-fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
-    let dx = end.x - start.x;
-    let dy = end.y - start.y;
-    let length_squared = dx * dx + dy * dy;
-    if length_squared <= f64::EPSILON {
-        return ((point.x - start.x).powi(2) + (point.y - start.y).powi(2)).sqrt();
-    }
-    let t =
-        (((point.x - start.x) * dx + (point.y - start.y) * dy) / length_squared).clamp(0.0, 1.0);
-    let nearest_x = start.x + t * dx;
-    let nearest_y = start.y + t * dy;
-    ((point.x - nearest_x).powi(2) + (point.y - nearest_y).powi(2)).sqrt()
-}
-
-/// 吸收动作发生时，对区域成员做一次网格平铺；这是单次布局，不是持续自动排版。
-fn tile_frame_members(notebook: &mut Notebook, frame_id: &str) {
-    let Some(index) = notebook
-        .frames
-        .iter()
-        .position(|frame| frame.id == frame_id)
-    else {
-        return;
-    };
-    let members = notebook.frames[index].members.clone();
-    let Some(count) = std::num::NonZeroUsize::new(members.len()) else {
-        return;
-    };
-    let columns = (count.get() as f64).sqrt().ceil() as usize;
-    let rows = count.get().div_ceil(columns);
-
-    let sizes: Vec<(String, f64, f64)> = members
-        .iter()
-        .filter_map(|member| {
-            notebook
-                .face(member)
-                .map(|face| (face.id.clone(), face.rect.width, face.rect.height))
-        })
-        .collect();
-    if sizes.is_empty() {
-        return;
-    }
-
-    let gap = 28.0;
-    let padding = 28.0;
-    let header = 48.0;
-    let cell_width = sizes.iter().map(|(_, width, _)| *width).fold(0.0, f64::max);
-    let cell_height = sizes
-        .iter()
-        .map(|(_, _, height)| *height)
-        .fold(0.0, f64::max);
-    let grid_width = columns as f64 * cell_width + (columns.saturating_sub(1)) as f64 * gap;
-    let grid_height = rows as f64 * cell_height + (rows.saturating_sub(1)) as f64 * gap;
-
-    {
-        let frame = &mut notebook.frames[index];
-        frame.rect.width = frame.rect.width.max(grid_width + padding * 2.0);
-        frame.rect.height = frame.rect.height.max(grid_height + header + padding * 2.0);
-    }
-    let frame = &notebook.frames[index];
-    let origin_x = frame.rect.x + ((frame.rect.width - grid_width) / 2.0).max(padding);
-    let origin_y =
-        frame.rect.y + header + ((frame.rect.height - header - grid_height) / 2.0).max(padding);
-
-    for (position, (member, width, height)) in sizes.iter().enumerate() {
-        let column = position % columns;
-        let row = position / columns;
-        if let Some(face) = notebook.face_mut(member) {
-            face.rect.x =
-                origin_x + column as f64 * (cell_width + gap) + (cell_width - width) / 2.0;
-            face.rect.y =
-                origin_y + row as f64 * (cell_height + gap) + (cell_height - height) / 2.0;
-        }
-    }
-}
-
-fn unique_id(notebook: &Notebook, prefix: &str) -> String {
-    let mut index = 1u32;
-    loop {
-        let candidate = format!("{prefix}_{index}");
-        let taken = notebook.face(&candidate).is_some()
-            || notebook.frames.iter().any(|frame| frame.id == candidate)
-            || notebook
-                .connectors
-                .iter()
-                .any(|connector| connector.id == candidate);
-        if !taken {
-            return candidate;
-        }
-        index += 1;
-    }
-}
-
-fn append_layout(
-    snapshot: &gtk::Snapshot,
-    layout: &pango::Layout,
-    x: f64,
-    y: f64,
-    color: &gdk::RGBA,
-) {
-    snapshot.save();
-    snapshot.translate(&graphene::Point::new(x as f32, y as f32));
-    snapshot.append_layout(layout, color);
-    snapshot.restore();
-}
-
-fn draw_source_link_button(
-    cr: &cairo::Context,
-    context: &pango::Context,
-    face: &Face,
-    palette: &Palette,
-) {
-    let rect = jump_button_rect(face);
-    let _ = cr.save();
-    rounded_rect(cr, rect, 7.0);
-    set_color(cr, &with_alpha(&palette.accent, 0.16));
-    let _ = cr.fill_preserve();
-    set_color(cr, &with_alpha(&palette.accent, 0.55));
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-
-    let layout = markdown::one_line_layout(context, "↗", rect.width - 4.0, 11.0, true);
-    let (width, height) = layout.pixel_size();
-    show_layout(
-        cr,
-        &layout,
-        rect.x + (rect.width - width as f64) / 2.0,
-        rect.y + (rect.height - height as f64) / 2.0,
-        &palette.accent,
-    );
-    let _ = cr.restore();
-}
-
-fn draw_copy_button(
-    cr: &cairo::Context,
-    _context: &pango::Context,
-    face: &Face,
-    palette: &Palette,
-) {
-    let rect = code_copy_button_rect(face);
-    let _ = cr.save();
-    rounded_rect(cr, rect, 7.0);
-    set_color(cr, &with_alpha(&palette.accent, 0.16));
-    let _ = cr.fill_preserve();
-    set_color(cr, &with_alpha(&palette.accent, 0.55));
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-
-    // 两个错位小方框表示“复制”。
-    let back = Rect::new(rect.x + 6.0, rect.y + 5.0, 8.0, 9.0);
-    let front = Rect::new(rect.x + 9.0, rect.y + 8.0, 8.0, 9.0);
-    set_color(cr, &palette.accent);
-    cr.set_line_width(1.3);
-    rounded_rect(cr, back, 1.5);
-    let _ = cr.stroke();
-    rounded_rect(cr, front, 1.5);
-    set_color(cr, &palette.card);
-    let _ = cr.fill_preserve();
-    set_color(cr, &palette.accent);
-    let _ = cr.stroke();
-    let _ = cr.restore();
-}
-
-fn draw_macro_button(
-    cr: &cairo::Context,
-    context: &pango::Context,
-    face: &Face,
-    enabled: bool,
-    command: &str,
-    area: Rect,
-    palette: &Palette,
-) {
-    let button = macro_button_rect(face);
-    if button.width <= 2.0 || button.height <= 2.0 {
-        return;
-    }
-    let _ = cr.save();
-    cr.rectangle(area.x, area.y, area.width, area.height);
-    cr.clip();
-
-    rounded_rect(cr, button, 10.0);
-    set_color(
-        cr,
-        &if enabled {
-            with_alpha(&palette.accent, 0.13)
-        } else {
-            with_alpha(&palette.dim, 0.05)
-        },
-    );
-    let _ = cr.fill_preserve();
-    set_color(
-        cr,
-        &if enabled {
-            with_alpha(&palette.accent, 0.55)
-        } else {
-            with_alpha(&palette.code_border, 1.0)
-        },
-    );
-    cr.set_line_width(1.3);
-    let _ = cr.stroke();
-
-    let label = if !enabled {
-        "宏未启用 · 在检查器中打开开关"
-    } else if command.trim().is_empty() {
-        "宏已启用 · 尚未填写命令"
-    } else {
-        "▶ 运行宏"
-    };
-    let label_layout =
-        markdown::plain_layout(context, label, button.width - 32.0, 13.0, true, true);
-    let (label_width, label_height) = label_layout.pixel_size();
-    let command_line = command.lines().next().unwrap_or_default().trim();
-    let hint = if enabled && !command_line.is_empty() {
-        command_line
-    } else {
-        "执行前会显示完整命令并要求确认"
-    };
-    let hint_layout = markdown::one_line_layout(context, hint, button.width - 32.0, 9.5, false);
-    let hint_height = hint_layout.pixel_size().1 as f64;
-
-    let total_height = label_height as f64 + 10.0 + hint_height;
-    let top = button.y + (button.height - total_height).max(8.0) / 2.0;
-    show_layout(
-        cr,
-        &label_layout,
-        button.x + 16.0,
-        top,
-        if enabled {
-            &palette.accent
-        } else {
-            &palette.dim
-        },
-    );
-    let _ = label_width;
-    show_layout(
-        cr,
-        &hint_layout,
-        button.x + 16.0,
-        top + label_height as f64 + 10.0,
-        &palette.dim,
-    );
-    let _ = cr.restore();
-}
-
-fn draw_resize_handle(cr: &cairo::Context, face: Rect, zoom: f64, palette: &Palette) {
-    let zoom = zoom.max(0.0001);
-    let size = 10.0 / zoom;
-    let inset = 3.0 / zoom;
-    let handle = Rect::new(
-        face.right() - size - inset,
-        face.bottom() - size - inset,
-        size,
-        size,
-    );
-
-    rounded_rect(cr, handle, 2.5 / zoom);
-    set_color(cr, &palette.accent);
-    let _ = cr.fill_preserve();
-    cr.set_line_width(1.5 / zoom);
-    set_color(cr, &palette.card);
-    let _ = cr.stroke();
-}
-
-fn mono_layout(
-    context: &pango::Context,
-    text: &str,
-    font: &pango::FontDescription,
-) -> pango::Layout {
-    let layout = pango::Layout::new(context);
-    layout.set_text(text);
-    layout.set_font_description(Some(font));
-    layout.set_single_paragraph_mode(true);
-    layout
-}
-
-fn styled_line_layout(
-    context: &pango::Context,
-    line: &source::StyledLine,
-    font: &pango::FontDescription,
-) -> pango::Layout {
-    let mut text = String::new();
-    let attrs = pango::AttrList::new();
-
-    for segment in &line.segments {
-        let start = text.len();
-        text.push_str(&segment.text);
-        let end = text.len();
-        if end <= start {
-            continue;
-        }
-        let mut attr: pango::Attribute = pango::AttrColor::new_foreground(
-            segment.red as u16 * 257,
-            segment.green as u16 * 257,
-            segment.blue as u16 * 257,
-        )
-        .into();
-        attr.set_start_index(start as u32);
-        attr.set_end_index(end as u32);
-        attrs.insert(attr);
-    }
-
-    let layout = pango::Layout::new(context);
-    layout.set_text(&text);
-    layout.set_font_description(Some(font));
-    layout.set_attributes(Some(&attrs));
-    layout.set_single_paragraph_mode(true);
-    layout
-}
-
-/// 在 Cairo 中绘制 Pango 布局，与图形共享同一个变换层。
-fn show_layout(cr: &cairo::Context, layout: &pango::Layout, x: f64, y: f64, color: &gdk::RGBA) {
-    let _ = cr.save();
-    cr.translate(x, y);
-    set_color(cr, color);
-    pangocairo::functions::show_layout(cr, layout);
-    let _ = cr.restore();
-}
-
-fn set_color(cr: &cairo::Context, color: &gdk::RGBA) {
-    cr.set_source_rgba(
-        color.red() as f64,
-        color.green() as f64,
-        color.blue() as f64,
-        color.alpha() as f64,
-    );
-}
-
-fn with_alpha(color: &gdk::RGBA, alpha: f32) -> gdk::RGBA {
-    gdk::RGBA::new(
-        color.red(),
-        color.green(),
-        color.blue(),
-        alpha * color.alpha(),
-    )
-}
-
-fn rounded_rect(cr: &cairo::Context, rect: Rect, radius: f64) {
-    let radius = radius.max(0.0).min(rect.width / 2.0).min(rect.height / 2.0);
-    let x = rect.x;
-    let y = rect.y;
-    let right = rect.right();
-    let bottom = rect.bottom();
-
-    cr.new_sub_path();
-    cr.arc(right - radius, y + radius, radius, -FRAC_PI_2, 0.0);
-    cr.arc(right - radius, bottom - radius, radius, 0.0, FRAC_PI_2);
-    cr.arc(x + radius, bottom - radius, radius, FRAC_PI_2, PI);
-    cr.arc(x + radius, y + radius, radius, PI, PI + FRAC_PI_2);
-    cr.close_path();
-}
-
-fn border_point(rect: Rect, target: Point) -> Point {
-    let center = rect.center();
-    let dx = target.x - center.x;
-    let dy = target.y - center.y;
-    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
-        return center;
-    }
-
-    let half_width = rect.width / 2.0;
-    let half_height = rect.height / 2.0;
-    let tx = if dx.abs() > 1e-6 {
-        half_width / dx.abs()
-    } else {
-        f64::INFINITY
-    };
-    let ty = if dy.abs() > 1e-6 {
-        half_height / dy.abs()
-    } else {
-        f64::INFINITY
-    };
-    let t = tx.min(ty);
-    Point::new(center.x + dx * t, center.y + dy * t)
-}
-
-fn rects_intersect(a: Rect, b: Rect) -> bool {
-    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
