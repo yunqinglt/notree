@@ -21,10 +21,7 @@ pub fn note_layout(
 }
 
 pub fn code_font_description() -> pango::FontDescription {
-    let mut description = pango::FontDescription::new();
-    description.set_family("Monospace");
-    description.set_size((CODE_PT * pango::SCALE as f32) as i32);
-    description
+    crate::settings::code_font_description()
 }
 
 /// 单行控件标题，超宽时以省略号收尾。

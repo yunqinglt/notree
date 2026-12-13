@@ -162,7 +162,35 @@ pub fn build(
         });
     }
 
-    let frame = tool_button("window-new-symbolic", "添加区域");
+    let macro_button = tool_button(
+        "utilities-terminal-symbolic",
+        "添加宏命令按钮；双击面在检查器中开启并填写命令",
+    );
+    {
+        let canvas = canvas.clone();
+        let toast_overlay = toast_overlay.clone();
+        macro_button.connect_clicked(move |_| {
+            if canvas
+                .add_face(
+                    "宏命令",
+                    FaceKind::Macro {
+                        enabled: false,
+                        command: String::new(),
+                    },
+                    340.0,
+                    220.0,
+                )
+                .is_none()
+            {
+                toast(&toast_overlay, "还没有打开的笔记本");
+            }
+        });
+    }
+
+    let frame = tool_button(
+        "window-new-symbolic",
+        "添加区域；双击区域设置标题并勾选吸收的节点",
+    );
     {
         let canvas = canvas.clone();
         let toast_overlay = toast_overlay.clone();
@@ -175,7 +203,7 @@ pub fn build(
 
     let connector = tool_button(
         "insert-link-symbolic",
-        "从选中面开始连线；先点源码行可锚定该行，再点另一个面",
+        "从选中面或区域开始连线；先点源码行可锚定该行",
     );
     {
         let canvas = canvas.clone();
@@ -184,20 +212,29 @@ pub fn build(
         });
     }
 
-    let delete = tool_button("edit-delete-symbolic", "删除选中的面");
+    let delete = tool_button("edit-delete-symbolic", "删除选中的面、区域或连线");
     {
         let canvas = canvas.clone();
         let toast_overlay = toast_overlay.clone();
         delete.connect_clicked(move |_| {
             if canvas.delete_selected() {
-                toast(&toast_overlay, "已删除选中的面");
+                toast(&toast_overlay, "已删除选中项");
             } else {
-                toast(&toast_overlay, "没有选中的面");
+                toast(&toast_overlay, "没有选中的项");
             }
         });
     }
 
-    for button in [&note, &code, &image, &pdf, &web, &frame, &connector] {
+    for button in [
+        &note,
+        &code,
+        &image,
+        &pdf,
+        &web,
+        &macro_button,
+        &frame,
+        &connector,
+    ] {
         bar.append(button);
     }
 

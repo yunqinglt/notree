@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::paths;
@@ -90,6 +90,27 @@ impl Notebook {
 
     pub fn face_mut(&mut self, id: &str) -> Option<&mut Face> {
         self.faces.iter_mut().find(|face| face.id == id)
+    }
+
+    pub fn frame(&self, id: &str) -> Option<&Frame> {
+        self.frames.iter().find(|frame| frame.id == id)
+    }
+
+    /// 连线端点可以引用面，也可以引用区域（区域标题因此可被其他节点引用）。
+    pub fn node_title(&self, id: &str) -> Option<&str> {
+        self.face(id)
+            .map(|face| face.title.as_str())
+            .or_else(|| self.frame(id).map(|frame| frame.title.as_str()))
+    }
+
+    pub fn node_rect(&self, id: &str) -> Option<Rect> {
+        self.face(id)
+            .map(|face| face.rect)
+            .or_else(|| self.frame(id).map(|frame| frame.rect))
+    }
+
+    pub fn is_node(&self, id: &str) -> bool {
+        self.node_title(id).is_some()
     }
 
     pub fn scene_bounds(&self) -> Option<Rect> {
@@ -188,9 +209,18 @@ impl Notebook {
                         paths::validate_repo_path(snapshot)?;
                     }
                 }
+                FaceKind::Macro { command, .. } => {
+                    if command.len() > 16 * 1024 {
+                        return Err(Error::Invalid(format!(
+                            "面 {} 的宏命令超过 16 KiB",
+                            face.id
+                        )));
+                    }
+                }
             }
         }
 
+        let mut member_owner: HashMap<&str, &str> = HashMap::new();
         for frame in &self.frames {
             if !is_valid_id(&frame.id) {
                 return Err(Error::Invalid(format!("区域的 id 非法：{}", frame.id)));
@@ -202,6 +232,28 @@ impl Notebook {
                 return Err(Error::Invalid(format!("区域 {} 缺少标题", frame.id)));
             }
             validate_rect("区域", &frame.id, frame.rect)?;
+
+            let mut frame_members: HashSet<&str> = HashSet::new();
+            for member in &frame.members {
+                if self.face(member).is_none() {
+                    return Err(Error::Invalid(format!(
+                        "区域 {} 吸收了不存在的面：{}",
+                        frame.id, member
+                    )));
+                }
+                if !frame_members.insert(member.as_str()) {
+                    return Err(Error::Invalid(format!(
+                        "区域 {} 重复吸收面：{}",
+                        frame.id, member
+                    )));
+                }
+                if let Some(owner) = member_owner.insert(member.as_str(), frame.id.as_str()) {
+                    return Err(Error::Invalid(format!(
+                        "面 {member} 同属两个区域：{owner} 与 {}",
+                        frame.id
+                    )));
+                }
+            }
         }
 
         for connector in &self.connectors {
@@ -212,9 +264,15 @@ impl Notebook {
                 return Err(Error::Invalid(format!("重复的 id：{}", connector.id)));
             }
             for (label, endpoint) in [("起点", &connector.from), ("终点", &connector.to)] {
-                if self.face(&endpoint.face).is_none() {
+                if self.node_title(&endpoint.face).is_none() {
                     return Err(Error::Invalid(format!(
-                        "连线 {} 的{label}引用了不存在的面：{}",
+                        "连线 {} 的{label}引用了不存在的面或区域：{}",
+                        connector.id, endpoint.face
+                    )));
+                }
+                if endpoint.anchor.is_some() && self.face(&endpoint.face).is_none() {
+                    return Err(Error::Invalid(format!(
+                        "连线 {} 的{label}把源码/页码锚点指向了区域：{}",
                         connector.id, endpoint.face
                     )));
                 }
@@ -296,6 +354,11 @@ pub enum FaceKind {
         /// 预渲染的静态快照，仓库根相对路径。
         snapshot: Option<String>,
     },
+    /// 命令按钮：只有在启用并由用户确认后才在仓库根目录执行。
+    Macro {
+        enabled: bool,
+        command: String,
+    },
 }
 
 impl FaceKind {
@@ -306,6 +369,7 @@ impl FaceKind {
             FaceKind::Image { .. } => "image",
             FaceKind::Pdf { .. } => "pdf",
             FaceKind::Web { .. } => "web",
+            FaceKind::Macro { .. } => "macro",
         }
     }
 }
@@ -367,12 +431,15 @@ pub struct Frame {
     pub id: String,
     pub title: String,
     pub rect: Rect,
+    /// 被区域吸收的面 id。区域整体拖动时会一起移动这些面。
+    pub members: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Connector {
     pub id: String,
     pub kind: ConnectorKind,
+    /// 端点 id 可以是面，也可以是区域标题引用。
     pub from: Endpoint,
     pub to: Endpoint,
     pub label: Option<String>,
@@ -383,6 +450,8 @@ pub enum ConnectorKind {
     #[default]
     Arrow,
     Line,
+    DashedArrow,
+    DashedLine,
 }
 
 impl ConnectorKind {
@@ -390,6 +459,8 @@ impl ConnectorKind {
         match self {
             ConnectorKind::Arrow => "arrow",
             ConnectorKind::Line => "line",
+            ConnectorKind::DashedArrow => "dashed-arrow",
+            ConnectorKind::DashedLine => "dashed-line",
         }
     }
 
@@ -397,8 +468,18 @@ impl ConnectorKind {
         match value {
             "arrow" => Ok(ConnectorKind::Arrow),
             "line" => Ok(ConnectorKind::Line),
+            "dashed-arrow" => Ok(ConnectorKind::DashedArrow),
+            "dashed-line" => Ok(ConnectorKind::DashedLine),
             other => Err(Error::Invalid(format!("未知的连线类型：{other}"))),
         }
+    }
+
+    pub fn is_dashed(self) -> bool {
+        matches!(self, ConnectorKind::DashedArrow | ConnectorKind::DashedLine)
+    }
+
+    pub fn has_arrow(self) -> bool {
+        matches!(self, ConnectorKind::Arrow | ConnectorKind::DashedArrow)
     }
 }
 

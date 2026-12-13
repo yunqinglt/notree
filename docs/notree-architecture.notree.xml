@@ -24,7 +24,7 @@
 3. **引用而非拷贝**：源码面保存仓库相对路径与行区间，跟随工作区内容。
 4. **单一事实源**：画布文件即模型；内存模型必须能原样写回（round-trip）。
 5. **崩溃安全**：原子写入 + 恢复日志；异常不应以丢失笔记收场。
-6. **渐进增强**：首版只做树、面/线、存取与恢复；PDF 锚点、网页、命令按钮在格式中预留。
+6. **渐进增强**：从树、面/线、存取与恢复起步；PDF、网页、宏、区域层级与配置已接入，格式保留继续扩展的空间。
 7. **原生 GNOME**：GTK4 + Libadwaita，跟随系统主题、缩放与输入法。
 ]]></note>
     </face>
@@ -58,7 +58,7 @@
 - 编辑中 `kill -9` → 重开提示恢复，内容不丢。
 - 手工破坏 XML → 只读报错，原文件不被覆盖。
 
-暂不包含：PDF/网页/命令面、CMake 面板、git 集成、全文检索。
+后续扩展：CMake 面板、自动保存恢复提示、全文检索；PDF、网页、宏面、区域层级与 Git 管理已接入。
 ]]></note>
     </face>
     <face id="f_faces" type="note" title="面 Face" x="640" y="120" width="560" height="440">
@@ -72,11 +72,11 @@
 - `image`：引用 `docs/assets/images/` 中的图片。
 - `pdf`：引用 `docs/assets/pdf/` 中的 PDF 与页码，运行时经 `pdftoppm` 缓存为纹理。
 - `web`：URL；后台线程用浏览器 UA 抓取标题与正文文本，快照可选作离线回退，不依赖 WebKit。
-- 预留：`command`（白名单命令按钮）。
+- `macro`：命令按钮；命令在启用后由检查器编辑，执行前必须确认。
 
 面是内容的唯一边界：源码不粘贴为文本，图片不内联进 XML，一切大内容都以引用保存。
 
-后续：每个面可以有标签与色彩语义；首版只保留标题。
+源码面还提供复制按钮、行拖选与双击行号建立资源引用；区域通过吸收成员形成一层层级，标题可被连线与源码行引用。
 ]]></note>
     </face>
     <face id="f_lines" type="note" title="线 Connector 与区域 Frame" x="640" y="600" width="560" height="360">
@@ -84,15 +84,17 @@
 # 线 Connector 与区域 Frame
 
 ## 线
-连接两个面，可附带标签；默认锚定面的最近边框点。
+连接两个节点（面或区域标题），可附带可编辑标签；默认锚定最近边框点。
 
 - 精确锚点：源码行 `line="47"`、PDF 页 `page="812"`。
-- 首版实现箭头与直线；折线、虚线、颜色、线宽由格式预留。
+- 样式：箭头、直线、虚线箭头、虚线；点击选中，双击编辑文本与样式。
 - 线表达语义关系，不做布局约束——不要把它变成流程图引擎。
 
 ## 区域
 - 画布底层的带标题矩形，用于圈出模块或主题。
-- 区域只是空间标注，不构成层级：归属由位置表达，而非嵌套。
+- 区域可吸收面，成员关系写入 `<member>`；拖动区域会同步移动成员。
+- 吸收动作触发一次网格平铺，之后仍允许自由拖动，不做持续自动排版。
+- 区域标题可作为连线端点或源码行引用目标，因此标题是可引用的语义锚点。
 ]]></note>
     </face>
     <face id="f_format_overview" type="note" title="容器格式：总览" x="640" y="1000" width="560" height="440">
@@ -176,10 +178,12 @@ docs/
 - **ID**：`[A-Za-z][A-Za-z0-9_-]*`，文件内唯一；不随标题改变，由应用随机生成。
 - **几何**：场景单位 = 100% 缩放下的逻辑像素；x/y 可为负；宽高必须为正。
 - **路径**：一律相对仓库根，使用 `/`；拒绝绝对路径与 `..` 逃逸。
-- **面类型**：`note`、`code`、`image`、`pdf`、`web`；预留 `command`。
+- **面类型**：`note`、`code`、`image`、`pdf`、`web`、`macro`。
 - **源码引用**：`<code path start end language line_numbers>`，行号从 1 开始、闭区间；读取工作区，不复制源码。`line_numbers="relative"` 只影响显示，锚点仍用绝对行号。
-- **文本**：UTF-8；Markdown 原样保存在 CDATA 中，写入器负责在需要时拆分 CDATA 区段。
-- **锚点**：`<from>` / `<to>` 引用面；可选 `line`（源码行）或 `page`（PDF 页）；缺省取面的最近边框点。
+- **区域**：`<frame>` 可包含 `<member face="…"/>`；一个面最多属于一个区域，吸收关系必须引用存在的面。
+- **文本**：UTF-8；Markdown 与宏命令原样保存在 CDATA 中，写入器负责在需要时拆分 CDATA 区段。
+- **锚点**：`<from>` / `<to>` 引用面或区域；可选 `line`（源码行）或 `page`（PDF 页）；区域端点不能带锚点，缺省取最近边框点。
+- **连线样式**：`arrow`、`line`、`dashed-arrow`、`dashed-line`。
 - **附件**：`docs/assets/` 下按类型分目录，文件名以面 id 为前缀，避免冲突。
 - **校验**：id 唯一、引用存在、尺寸为正、类型子元素匹配；资产缺失降级为占位，不阻止打开。
 - **兼容**：新增可选元素/属性不升主版本；未知内容只读，绝不静默丢弃。
@@ -191,7 +195,7 @@ docs/
 # 保存、打开与异常恢复
 
 ## 正常路径
-- 每次编辑进入命令栈；撤销/重做在会话内可用。
+- 每次编辑进入撤销栈；撤销/重做在会话内可用，栈空时标题栏按钮自动禁用。
 - 变更后 2 秒静默自动保存；Ctrl+S 立即保存。
 - 保存 = 序列化 → 回读校验 → 写临时文件 → fsync → 原子重命名；失败保留原文件并报错。
 
@@ -209,8 +213,8 @@ docs/
 
 ```
 notree/
-├── crates/notree-core   # 无 GTK：模型、XML、校验、命令、恢复、路径
-└── crates/notree-app    # GTK4 + Libadwaita：窗口、侧栏、画布、编辑器
+├── crates/notree-core   # 无 GTK：模型、XML、校验、存储、恢复、路径
+└── crates/notree-app    # GTK4 + Libadwaita：窗口、侧栏、画布、编辑器、设置
 ```
 
 - 二进制 `notree`；应用 ID `io.github.yunqinglt.Notree`。
@@ -299,10 +303,14 @@ notree/
 
 本轮交互能力也在自举画布上验证：
 
-- 画布工具栏：添加笔记 / 源码 / 图片 / PDF / 网页 / 区域 / 连线，删除选中面。
+- 画布工具栏：添加笔记 / 源码 / 图片 / PDF / 网页 / 宏 / 区域 / 连线，删除选中项。
 - XML 片段剪贴板：Ctrl+C / X / V / D，粘贴时自动分配新 id 并落到视口中心。
-- 源码面：显式语言选择（此处为 Rust）、固定行号栏与语法高亮。
-- 交互反馈：快捷键操作会弹出 Toast；窗口左上角提供撤销 / 重做按钮。
+- 源码面：显式语言选择（此处为 Rust）、固定行号栏与语法高亮；标题栏的复制按钮可复制整段源码或拖选的行。
+- 区域层级：检查器可勾选吸收面并设置区域标题；吸收动作会做一次网格平铺，之后可自由拖动，不会被持续自动排版。拖动区域标题/空白处会整体移动成员。
+- 区域标题可被引用：连线端点可以是区域；双击源码行号后也可以选择区域作为高亮引用目标。
+- 连线：箭头 / 直线 / 虚线箭头 / 虚线四种样式，标签可编辑；点击连线后双击打开检查器。
+- 宏面：命令只有在检查器打开“启用命令执行”后才能编辑；点击宏按钮时先展示完整命令并请求确认，再在仓库根目录运行。
+- 交互反馈：快捷键操作会弹出 Toast；窗口左上角提供撤销 / 重做按钮，无可撤销/重做时自动禁用。
 - 缩放：小缩放只画标题，大缩放逐元素渲染，不再残缺。
 - 行引用：源码面的锚点行会高亮，Ctrl+左键跳到引用材料；其他面标题栏的跳转按钮可回到对应源码行。
 - 相对行号：左下角的“源码摘录”面从引用区间首行显示 1..N，锚点仍使用绝对行号。
@@ -320,6 +328,9 @@ notree/
     <face id="f_src_excerpt" type="code" title="源码摘录（相对行号）" x="80" y="3560" width="560" height="360">
       <code path="crates/notree-app/src/canvas.rs" start="180" end="195" language="Rust" line_numbers="relative"/>
     </face>
+    <face id="f_asset_macro" type="macro" title="宏：运行测试（宏面）" x="700" y="3620" width="560" height="240">
+      <macro enabled="true"><![CDATA[cargo test --workspace]]></macro>
+    </face>
   </faces>
   <frames>
     <frame id="fr_goals" title="目标、原则与路线" x="40" y="80" width="520" height="1740"/>
@@ -327,7 +338,14 @@ notree/
     <frame id="fr_app" title="应用实现与未决" x="1880" y="80" width="640" height="1560"/>
     <frame id="fr_source" title="源码锚点：实现验证格式" x="40" y="1860" width="2480" height="540"/>
     <frame id="fr_source_ui" title="源码锚点：工作台与 Git" x="40" y="2440" width="2480" height="540"/>
-    <frame id="fr_assets" title="多媒体元素与交互回归" x="40" y="3060" width="2600" height="900"/>
+    <frame id="fr_assets" title="多媒体元素与交互回归" x="40" y="3060" width="2600" height="900">
+      <member face="f_asset_note"/>
+      <member face="f_asset_image"/>
+      <member face="f_asset_pdf"/>
+      <member face="f_asset_web"/>
+      <member face="f_src_excerpt"/>
+      <member face="f_asset_macro"/>
+    </frame>
   </frames>
   <connectors>
     <connector id="c_vision_principles" type="arrow">
@@ -399,6 +417,16 @@ notree/
       <from face="f_asset_note"/>
       <to face="f_asset_web"/>
       <label>直连抓取</label>
+    </connector>
+    <connector id="c_assets_macro" type="dashed-arrow">
+      <from face="f_asset_note"/>
+      <to face="f_asset_macro"/>
+      <label>执行命令</label>
+    </connector>
+    <connector id="c_frame_reference" type="dashed-line">
+      <from face="f_src_canvas" line="10"/>
+      <to face="fr_assets"/>
+      <label>区域标题引用</label>
     </connector>
   </connectors>
 </notebook>

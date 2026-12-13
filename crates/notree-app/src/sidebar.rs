@@ -339,6 +339,7 @@ fn face_icon(kind: &FaceKind) -> &'static str {
         FaceKind::Image { .. } => "image-x-generic-symbolic",
         FaceKind::Pdf { .. } => "view-paged-symbolic",
         FaceKind::Web { .. } => "web-browser-symbolic",
+        FaceKind::Macro { .. } => "utilities-terminal-symbolic",
     }
 }
 
@@ -349,6 +350,7 @@ fn face_kind_label(kind: &FaceKind) -> &'static str {
         FaceKind::Image { .. } => "图片",
         FaceKind::Pdf { .. } => "PDF",
         FaceKind::Web { .. } => "网页",
+        FaceKind::Macro { .. } => "宏",
     }
 }
 

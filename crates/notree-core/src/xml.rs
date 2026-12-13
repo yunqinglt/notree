@@ -97,9 +97,9 @@ pub fn to_string(notebook: &Notebook) -> Result<String> {
     output.push_str("  <frames>\n");
     for frame in &notebook.frames {
         let rect = frame.rect;
-        writeln!(
+        write!(
             output,
-            "    <frame id=\"{}\" title=\"{}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/>",
+            "    <frame id=\"{}\" title=\"{}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
             escape(&frame.id),
             escape(&frame.title),
             num(rect.x),
@@ -108,6 +108,16 @@ pub fn to_string(notebook: &Notebook) -> Result<String> {
             num(rect.height)
         )
         .expect("writing to String cannot fail");
+        if frame.members.is_empty() {
+            output.push_str("/>\n");
+        } else {
+            output.push_str(">\n");
+            for member in &frame.members {
+                writeln!(output, "      <member face=\"{}\"/>", escape(member))
+                    .expect("writing to String cannot fail");
+            }
+            output.push_str("    </frame>\n");
+        }
     }
     output.push_str("  </frames>\n");
 
@@ -270,6 +280,12 @@ fn write_face(output: &mut String, face: &Face, indent: &str) {
             }
             output.push_str("/>\n");
         }
+        FaceKind::Macro { enabled, command } => {
+            write!(output, "{inner}<macro enabled=\"{enabled}\"><![CDATA[")
+                .expect("writing to String cannot fail");
+            output.push_str(&command.replace("]]>", "]]]]><![CDATA[>"));
+            output.push_str("]]></macro>\n");
+        }
     }
     writeln!(output, "{indent}</face>").expect("writing to String cannot fail");
 }
@@ -369,6 +385,26 @@ fn parse_face(node: Node<'_, '_>) -> Result<Face> {
                 snapshot: web.attribute("snapshot").map(str::to_owned),
             }
         }
+        "macro" => {
+            let macro_node = child_element(node, "macro")
+                .ok_or_else(|| Error::Invalid(format!("面 {id} 缺少 <macro> 子元素")))?;
+            let enabled = match macro_node.attribute("enabled").unwrap_or("false") {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "面 {id} 的宏启用状态不是布尔值：{other}"
+                    )));
+                }
+            };
+            let mut command = String::new();
+            for child in macro_node.children().filter(Node::is_text) {
+                if let Some(text) = child.text() {
+                    command.push_str(text);
+                }
+            }
+            FaceKind::Macro { enabled, command }
+        }
         other => return Err(Error::UnsupportedFaceType(other.to_string())),
     };
 
@@ -381,10 +417,18 @@ fn parse_face(node: Node<'_, '_>) -> Result<Face> {
 }
 
 fn parse_frame(node: Node<'_, '_>) -> Result<Frame> {
+    let mut members = Vec::new();
+    for member in node
+        .children()
+        .filter(|child| child.is_element() && child.tag_name().name() == "member")
+    {
+        members.push(required_attr(member, "face")?);
+    }
     Ok(Frame {
         id: required_attr(node, "id")?,
         title: required_attr(node, "title")?,
         rect: parse_rect(node)?,
+        members,
     })
 }
 

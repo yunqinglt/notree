@@ -1,11 +1,13 @@
 //! 无浏览器引擎的网页抓取：使用浏览器 UA 拉取 HTML，再做轻量文本提取。
 
+use std::thread;
 use std::time::Duration;
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 6_000;
+const MAX_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct WebPage {
@@ -22,13 +24,34 @@ pub fn fetch(url: &str) -> Result<WebPage, String> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(8))
         .build()
         .map_err(|error| format!("无法创建 HTTP 客户端：{error}"))?;
 
-    let response = client
-        .get(url)
-        .send()
-        .map_err(|error| format!("无法获取网页：{error}"))?;
+    // 某些网络或 CDN 会偶发重置连接；重试同一请求通常能恢复。
+    // 错误链会保留最后一次失败的 DNS / 代理 / TLS / 连接原因。
+    let mut failures = Vec::new();
+    let mut response = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match client.get(url).send() {
+            Ok(received) => {
+                response = Some(received);
+                break;
+            }
+            Err(error) => {
+                failures.push(format!("第 {attempt} 次：{}", error_chain(&error)));
+                if attempt < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(250 * attempt as u64));
+                }
+            }
+        }
+    }
+    let response = response.ok_or_else(|| {
+        format!(
+            "无法获取网页 {url}（已重试 {MAX_ATTEMPTS} 次）：{}",
+            failures.join("；")
+        )
+    })?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("网页返回 HTTP {status}"));
@@ -42,7 +65,7 @@ pub fn fetch(url: &str) -> Result<WebPage, String> {
         .to_ascii_lowercase();
     let bytes = response
         .bytes()
-        .map_err(|error| format!("无法读取网页内容：{error}"))?;
+        .map_err(|error| format!("无法读取网页内容：{}", error_chain(&error)))?;
     let bytes = &bytes[..bytes.len().min(MAX_BYTES)];
     let body = String::from_utf8_lossy(bytes);
 
@@ -71,6 +94,21 @@ pub fn fetch(url: &str) -> Result<WebPage, String> {
     }
 
     Err(format!("该地址不是可读取的文本内容（{content_type}）"))
+}
+
+/// reqwest 顶层错误常常只显示 "error sending request for url"；
+/// 把 source 链一并展示，才能区分 DNS、代理、TLS 与连接超时。
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(current) = source {
+        let message = current.to_string();
+        if !parts.iter().any(|part| part == &message) {
+            parts.push(message);
+        }
+        source = current.source();
+    }
+    parts.join("：")
 }
 
 fn first_heading(body: &str) -> Option<String> {
@@ -345,5 +383,25 @@ mod tests {
     #[test]
     fn decodes_numeric_entities() {
         assert_eq!(decode_entities("&#65;&#x42;"), "AB");
+    }
+
+    #[test]
+    fn error_chain_includes_causes() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "外层错误")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error = Outer(std::io::Error::other("底层原因"));
+        let text = error_chain(&error);
+        assert!(text.contains("外层错误"), "{text}");
+        assert!(text.contains("底层原因"), "{text}");
     }
 }

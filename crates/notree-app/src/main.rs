@@ -3,6 +3,7 @@ mod canvas;
 mod git_ui;
 mod inspector;
 mod markdown;
+mod settings;
 mod sidebar;
 mod source;
 mod source_dialog;
@@ -12,6 +13,7 @@ mod web;
 use std::path::PathBuf;
 
 fn main() -> gtk::glib::ExitCode {
+    settings::initialize();
     let workspace = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)

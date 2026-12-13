@@ -15,6 +15,7 @@ use notree_core::{FaceKind, Workspace, git, store, workspace};
 use crate::canvas::NotreeCanvas;
 use crate::git_ui;
 use crate::inspector::Inspector;
+use crate::settings;
 use crate::sidebar::Sidebar;
 use crate::source_dialog;
 use crate::toolbar;
@@ -37,6 +38,7 @@ pub fn run(workspace_path: PathBuf) -> glib::ExitCode {
 
 fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     toolbar::install_css();
+    settings::apply_color_scheme();
 
     let workspace = match Workspace::open(&workspace_path) {
         Ok(workspace) => workspace,
@@ -75,27 +77,25 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     redo_button.add_css_class("flat");
     header.pack_start(&redo_button);
 
-    let notebook_menu = gtk::MenuButton::new();
-    notebook_menu.set_icon_name("open-menu-symbolic");
-    notebook_menu.set_tooltip_text(Some("打开或新建笔记本"));
-    notebook_menu.add_css_class("flat");
-    let notebook_popover = gtk::Popover::new();
-    let notebook_menu_box = gtk::Box::new(Orientation::Vertical, 2);
-    notebook_menu_box.set_margin_top(6);
-    notebook_menu_box.set_margin_bottom(6);
-    notebook_menu_box.set_margin_start(6);
-    notebook_menu_box.set_margin_end(6);
-    let open_notebook_item = gtk::Button::with_label("打开笔记本…");
-    open_notebook_item.set_halign(gtk::Align::Fill);
-    open_notebook_item.add_css_class("flat");
-    let new_notebook_item = gtk::Button::with_label("新建笔记本…");
-    new_notebook_item.set_halign(gtk::Align::Fill);
-    new_notebook_item.add_css_class("flat");
-    notebook_menu_box.append(&open_notebook_item);
-    notebook_menu_box.append(&new_notebook_item);
-    notebook_popover.set_child(Some(&notebook_menu_box));
-    notebook_menu.set_popover(Some(&notebook_popover));
-    header.pack_start(&notebook_menu);
+    let open_notebook_button = gtk::Button::new();
+    open_notebook_button.add_css_class("flat");
+    open_notebook_button.set_tooltip_text(Some("打开已有笔记本"));
+    let open_box = gtk::Box::new(Orientation::Horizontal, 6);
+    open_box.append(&gtk::Image::from_icon_name("document-open-symbolic"));
+    let open_label = gtk::Label::new(Some("打开"));
+    open_box.append(&open_label);
+    open_notebook_button.set_child(Some(&open_box));
+    header.pack_start(&open_notebook_button);
+
+    let new_notebook_button = gtk::Button::new();
+    new_notebook_button.add_css_class("flat");
+    new_notebook_button.set_tooltip_text(Some("新建空白笔记本"));
+    let new_box = gtk::Box::new(Orientation::Horizontal, 6);
+    new_box.append(&gtk::Image::from_icon_name("document-new-symbolic"));
+    let new_label = gtk::Label::new(Some("新建"));
+    new_box.append(&new_label);
+    new_notebook_button.set_child(Some(&new_box));
+    header.pack_start(&new_notebook_button);
 
     let git_button = gtk::Button::new();
     git_button.add_css_class("flat");
@@ -128,6 +128,11 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     save_button.set_tooltip_text(Some("保存（Ctrl+S）"));
     save_button.add_css_class("flat");
 
+    let settings_button = gtk::Button::from_icon_name("preferences-system-symbolic");
+    settings_button.set_tooltip_text(Some("设置"));
+    settings_button.add_css_class("flat");
+    header.pack_end(&settings_button);
+
     header.pack_end(&save_button);
     header.pack_end(&fit);
     header.pack_end(&zoom_out);
@@ -137,22 +142,22 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     let inspector = Rc::new(Inspector::new(&canvas));
     {
         let inspector = inspector.clone();
-        canvas.set_selection_changed_handler(move |face| {
-            let keep = match (&face, inspector.current_face_id()) {
-                (Some(face), Some(editing)) => face.id == editing,
+        canvas.set_selection_changed_handler(move |node| {
+            let keep = match (&node, inspector.current_selection()) {
+                (Some(node), Some(editing)) => node.selection() == editing,
                 _ => false,
             };
             if !keep {
-                inspector.show_face(None);
+                inspector.show_node(None);
             }
         });
     }
     {
         let inspector = inspector.clone();
         let canvas_for_checkpoint = canvas.clone();
-        canvas.set_face_activated_handler(move |face| {
+        canvas.set_node_activated_handler(move |node| {
             canvas_for_checkpoint.push_undo_checkpoint();
-            inspector.show_face(Some(face));
+            inspector.show_node(Some(node));
         });
     }
 
@@ -231,6 +236,36 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         canvas.set_status_handler(move |message| toast(&toast_overlay, message));
     }
 
+    {
+        let window = window.clone();
+        let root = workspace.root().to_path_buf();
+        let toast_overlay = toast_overlay.clone();
+        canvas.set_macro_handler(move |title, command| {
+            present_macro_confirmation(
+                window.upcast_ref::<gtk::Window>(),
+                &root,
+                &title,
+                &command,
+                &toast_overlay,
+            );
+        });
+    }
+
+    {
+        let window = window.clone();
+        let handler_canvas = canvas.clone();
+        let toast_overlay = toast_overlay.clone();
+        canvas.set_source_line_pick_handler(move |source_id, line| {
+            present_source_line_picker(
+                window.upcast_ref::<gtk::Window>(),
+                &handler_canvas,
+                &toast_overlay,
+                &source_id,
+                line,
+            );
+        });
+    }
+
     let undo_action: Rc<dyn Fn()> = {
         let canvas = canvas.clone();
         let toast_overlay = toast_overlay.clone();
@@ -261,6 +296,17 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     {
         let redo_action = redo_action.clone();
         redo_button.connect_clicked(move |_| redo_action());
+    }
+    {
+        let history_canvas = canvas.clone();
+        let undo_button = undo_button.clone();
+        let redo_button = redo_button.clone();
+        canvas.set_history_changed_handler(move || {
+            let can_undo = history_canvas.can_undo();
+            let can_redo = history_canvas.can_redo();
+            undo_button.set_sensitive(can_undo);
+            redo_button.set_sensitive(can_redo);
+        });
     }
 
     let current_path: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
@@ -453,10 +499,8 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         let root = workspace.root().to_path_buf();
         let toast_overlay = toast_overlay.clone();
         let request_open_notebook = request_open_notebook.clone();
-        let popover = notebook_popover.clone();
 
-        open_notebook_item.connect_clicked(move |_| {
-            popover.popdown();
+        open_notebook_button.connect_clicked(move |_| {
             let request_open_notebook = request_open_notebook.clone();
             let toast_overlay = toast_overlay.clone();
             choose_notebook(window.upcast_ref::<gtk::Window>(), &root, move |path| {
@@ -477,10 +521,8 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         let workspace = workspace.clone();
         let open_notebook = open_notebook.clone();
         let refresh_git = refresh_git.clone();
-        let popover = notebook_popover.clone();
 
-        new_notebook_item.connect_clicked(move |_| {
-            popover.popdown();
+        new_notebook_button.connect_clicked(move |_| {
             let window_for_dialog = window.clone();
             let workspace = workspace.clone();
             let open_notebook = open_notebook.clone();
@@ -576,6 +618,18 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
             let _ = save_current();
         });
     }
+    {
+        let window = window.clone();
+        let settings_button = settings_button.clone();
+        let canvas = canvas.clone();
+        settings_button.connect_clicked(move |_| {
+            let canvas = canvas.clone();
+            settings::present(
+                window.upcast_ref::<gtk::Window>(),
+                Rc::new(move || canvas.queue_draw()),
+            );
+        });
+    }
 
     {
         let window = window.clone();
@@ -609,15 +663,23 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
             if !control {
                 if key == gdk::Key::Delete && canvas.has_focus() {
                     if canvas.delete_selected() {
-                        toast(&toast_overlay, "已删除选中的面");
+                        toast(&toast_overlay, "已删除选中项");
                     } else {
-                        toast(&toast_overlay, "没有选中的面");
+                        toast(&toast_overlay, "没有选中的项");
                     }
                     return glib::Propagation::Stop;
                 }
                 if key == gdk::Key::Escape {
                     if canvas.clear_selection() {
                         toast(&toast_overlay, "已取消选择");
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::Return && canvas.has_focus() {
+                    if canvas.activate_selected() {
+                        toast(&toast_overlay, "已打开检查器");
+                    } else {
+                        toast(&toast_overlay, "没有选中的项");
                     }
                     return glib::Propagation::Stop;
                 }
@@ -664,10 +726,12 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
                 }
                 // 只有画布拥有焦点时才接管剪贴板，避免抢走检查器输入框的原生编辑行为。
                 gdk::Key::c | gdk::Key::C if canvas.has_focus() => {
-                    if canvas.copy_selected() {
+                    if let Some(count) = canvas.copy_code_selection() {
+                        toast(&toast_overlay, format!("已复制 {count} 行源码"));
+                    } else if canvas.copy_selected() {
                         toast(&toast_overlay, "已复制面的 XML 片段");
                     } else {
-                        toast(&toast_overlay, "没有选中的面");
+                        toast(&toast_overlay, "没有可复制的选中项");
                     }
                     glib::Propagation::Stop
                 }
@@ -969,6 +1033,267 @@ fn file_stem(path: &std::path::Path) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "源码".to_string())
+}
+
+fn present_macro_confirmation(
+    parent: &gtk::Window,
+    root: &Path,
+    title: &str,
+    command: &str,
+    toast_overlay: &adw::ToastOverlay,
+) {
+    let dialog = adw::AlertDialog::new(
+        Some("确认执行宏命令"),
+        Some(&format!(
+            "宏「{title}」将在工作区根目录\n{}\n执行以下命令：",
+            root.display()
+        )),
+    );
+    let command_view = gtk::TextView::new();
+    command_view.set_editable(false);
+    command_view.set_monospace(true);
+    command_view.set_wrap_mode(gtk::WrapMode::WordChar);
+    command_view.set_left_margin(10);
+    command_view.set_right_margin(10);
+    command_view.set_top_margin(8);
+    command_view.set_bottom_margin(8);
+    command_view.buffer().set_text(command);
+    let command_scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .min_content_height(120)
+        .max_content_height(240)
+        .child(&command_view)
+        .build();
+    command_scroller.add_css_class("frame");
+    dialog.set_extra_child(Some(&command_scroller));
+    dialog.add_response("cancel", "取消");
+    dialog.add_response("run", "执行命令");
+    dialog.set_response_appearance("run", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let parent_for_response = parent.clone();
+    let root = root.to_path_buf();
+    let title = title.to_string();
+    let command = command.to_string();
+    let toast_overlay = toast_overlay.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response == "run" {
+            run_macro_command(
+                &parent_for_response,
+                &root,
+                &title,
+                &command,
+                &toast_overlay,
+            );
+        }
+    });
+    dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
+}
+
+fn run_macro_command(
+    parent: &gtk::Window,
+    root: &Path,
+    title: &str,
+    command: &str,
+    toast_overlay: &adw::ToastOverlay,
+) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let root_for_thread = root.to_path_buf();
+    let command_for_thread = command.to_string();
+    std::thread::spawn(move || {
+        let result = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command_for_thread)
+            .current_dir(&root_for_thread)
+            .output();
+        let _ = sender.send(result);
+    });
+
+    let toast_message = adw::Toast::new("正在执行宏命令…");
+    toast_message.set_timeout(2);
+    toast_overlay.add_toast(toast_message);
+
+    let parent = parent.clone();
+    let title = title.to_string();
+    let toast_overlay = toast_overlay.clone();
+    glib::timeout_add_local(
+        std::time::Duration::from_millis(100),
+        move || match receiver.try_recv() {
+            Ok(result) => {
+                show_macro_result(&parent, &title, result, &toast_overlay);
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                show_macro_result(
+                    &parent,
+                    &title,
+                    Err(std::io::Error::other("命令执行线程意外结束")),
+                    &toast_overlay,
+                );
+                glib::ControlFlow::Break
+            }
+        },
+    );
+}
+
+fn show_macro_result(
+    parent: &gtk::Window,
+    title: &str,
+    result: std::io::Result<std::process::Output>,
+    toast_overlay: &adw::ToastOverlay,
+) {
+    let (success, detail, output) = match result {
+        Ok(output) => {
+            let mut combined = String::new();
+            combined.push_str(&String::from_utf8_lossy(&output.stdout));
+            if !output.stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            if combined.chars().count() > 12_000 {
+                combined = combined.chars().take(12_000).collect();
+                combined.push_str("\n…（输出已截断）");
+            }
+            if combined.trim().is_empty() {
+                combined.push_str("（命令没有输出）");
+            }
+            let success = output.status.success();
+            let detail = match output.status.code() {
+                Some(code) => format!("退出码：{code}"),
+                None => output.status.to_string(),
+            };
+            (success, detail, combined)
+        }
+        Err(error) => (false, error.to_string(), String::new()),
+    };
+
+    let dialog = adw::AlertDialog::new(
+        Some(if success {
+            "宏执行完成"
+        } else {
+            "宏执行失败"
+        }),
+        Some(&format!("{title}\n{detail}")),
+    );
+    if !output.is_empty() {
+        let output_view = gtk::TextView::new();
+        output_view.set_editable(false);
+        output_view.set_monospace(true);
+        output_view.set_wrap_mode(gtk::WrapMode::WordChar);
+        output_view.set_left_margin(10);
+        output_view.set_right_margin(10);
+        output_view.set_top_margin(8);
+        output_view.set_bottom_margin(8);
+        output_view.buffer().set_text(&output);
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .min_content_height(140)
+            .max_content_height(360)
+            .child(&output_view)
+            .build();
+        scroller.add_css_class("frame");
+        dialog.set_extra_child(Some(&scroller));
+    }
+    dialog.add_response("close", "关闭");
+    dialog.set_default_response(Some("close"));
+    dialog.set_close_response("close");
+    dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
+    toast(
+        toast_overlay,
+        if success {
+            "宏执行完成"
+        } else {
+            "宏执行失败，请查看输出"
+        },
+    );
+}
+
+fn present_source_line_picker(
+    parent: &gtk::Window,
+    canvas: &NotreeCanvas,
+    toast_overlay: &adw::ToastOverlay,
+    source_id: &str,
+    line: u32,
+) {
+    let Some(notebook) = canvas.notebook() else {
+        return;
+    };
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for face in &notebook.faces {
+        if face.id == source_id {
+            continue;
+        }
+        targets.push((
+            face.id.clone(),
+            format!("{} · {}", face.title, face_type_label(&face.kind)),
+        ));
+    }
+    for frame in &notebook.frames {
+        let members = if frame.members.is_empty() {
+            String::new()
+        } else {
+            format!(" · {} 个节点", frame.members.len())
+        };
+        targets.push((frame.id.clone(), format!("{} · 区域{members}", frame.title)));
+    }
+
+    if targets.is_empty() {
+        toast(toast_overlay, "没有可建立引用的资源面或区域");
+        return;
+    }
+
+    let labels: Vec<&str> = targets.iter().map(|(_, label)| label.as_str()).collect();
+    let dropdown = gtk::DropDown::from_strings(&labels);
+    dropdown.set_selected(0);
+    dropdown.set_hexpand(true);
+
+    let dialog = adw::AlertDialog::new(
+        Some("建立源码高亮引用"),
+        Some(&format!(
+            "选择第 {line} 行要引用的资源面或区域。建立后行号会高亮，Ctrl+左键可跳转。"
+        )),
+    );
+    dialog.set_extra_child(Some(&dropdown));
+    dialog.add_response("cancel", "取消");
+    dialog.add_response("link", "建立引用");
+    dialog.set_response_appearance("link", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("link"));
+    dialog.set_close_response("cancel");
+
+    let canvas = canvas.clone();
+    let toast_overlay = toast_overlay.clone();
+    let source_id = source_id.to_string();
+    dialog.connect_response(None, move |_, response| {
+        if response == "link" {
+            let index = dropdown.selected() as usize;
+            let Some((target_id, _)) = targets.get(index) else {
+                return;
+            };
+            if canvas.create_line_reference(&source_id, line, target_id) {
+                toast(&toast_overlay, "已建立源码行引用");
+            } else {
+                toast(&toast_overlay, "无法建立引用");
+            }
+        }
+    });
+    dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
+}
+
+fn face_type_label(kind: &notree_core::FaceKind) -> &'static str {
+    match kind {
+        notree_core::FaceKind::Note { .. } => "笔记",
+        notree_core::FaceKind::Code { .. } => "源码",
+        notree_core::FaceKind::Image { .. } => "图片",
+        notree_core::FaceKind::Pdf { .. } => "PDF",
+        notree_core::FaceKind::Web { .. } => "网页",
+        notree_core::FaceKind::Macro { .. } => "宏",
+    }
 }
 
 fn paste_from_clipboard(canvas: &NotreeCanvas, toast_overlay: &adw::ToastOverlay) {

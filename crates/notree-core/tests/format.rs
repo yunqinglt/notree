@@ -63,15 +63,25 @@ fn sample_notebook() -> Notebook {
                     snapshot: Some("docs/assets/web/preview.png".to_string()),
                 },
             },
+            Face {
+                id: "f_macro".to_string(),
+                title: "构建".to_string(),
+                rect: Rect::new(20.0, 640.0, 280.0, 160.0),
+                kind: FaceKind::Macro {
+                    enabled: true,
+                    command: "cargo test --workspace\n".to_string(),
+                },
+            },
         ],
         frames: vec![Frame {
             id: "fr_design".to_string(),
             title: "设计".to_string(),
             rect: Rect::new(0.0, 0.0, 960.0, 600.0),
+            members: vec!["f_note".to_string(), "f_code".to_string()],
         }],
         connectors: vec![Connector {
             id: "c_code_note".to_string(),
-            kind: ConnectorKind::Arrow,
+            kind: ConnectorKind::DashedArrow,
             from: Endpoint {
                 face: "f_code".to_string(),
                 anchor: Some(Anchor::Line(3)),
@@ -103,11 +113,83 @@ fn writes_stable_output() {
 }
 
 #[test]
+fn round_trips_all_connector_styles_and_macro_cdata() {
+    for kind in [
+        ConnectorKind::Arrow,
+        ConnectorKind::Line,
+        ConnectorKind::DashedArrow,
+        ConnectorKind::DashedLine,
+    ] {
+        let mut notebook = sample_notebook();
+        notebook.connectors[0].kind = kind;
+        let text = xml::to_string(&notebook).expect("serialize connector style");
+        let parsed = xml::from_str(&text).expect("parse connector style");
+        assert_eq!(parsed.connectors[0].kind, kind);
+    }
+
+    let mut notebook = sample_notebook();
+    if let FaceKind::Macro { command, .. } = &mut notebook.faces[5].kind {
+        *command = "printf ']]>'\n".to_string();
+    }
+    let text = xml::to_string(&notebook).expect("serialize macro CDATA");
+    let parsed = xml::from_str(&text).expect("parse macro CDATA");
+    assert_eq!(parsed, notebook);
+}
+
+#[test]
 fn rejects_dangling_connector() {
     let mut notebook = sample_notebook();
     notebook.connectors[0].to.face = "f_missing".to_string();
     let error = xml::to_string(&notebook).expect_err("must reject dangling connector");
     assert!(error.to_string().contains("f_missing"), "{error}");
+}
+
+#[test]
+fn connectors_can_reference_a_frame_title() {
+    let mut notebook = sample_notebook();
+    notebook.connectors.push(Connector {
+        id: "c_to_frame".to_string(),
+        kind: ConnectorKind::DashedLine,
+        from: Endpoint {
+            face: "f_code".to_string(),
+            anchor: Some(Anchor::Line(1)),
+        },
+        to: Endpoint {
+            face: "fr_design".to_string(),
+            anchor: None,
+        },
+        label: Some("区域引用".to_string()),
+    });
+    let text = xml::to_string(&notebook).expect("frame endpoints are allowed");
+    let parsed = xml::from_str(&text).expect("parse frame endpoint");
+    assert_eq!(parsed, notebook);
+}
+
+#[test]
+fn rejects_anchor_on_frame_endpoint() {
+    let mut notebook = sample_notebook();
+    notebook.connectors[0].to.face = "fr_design".to_string();
+    notebook.connectors[0].to.anchor = Some(Anchor::Line(1));
+    let error = xml::to_string(&notebook).expect_err("frames cannot carry line anchors");
+    assert!(error.to_string().contains("锚点"), "{error}");
+}
+
+#[test]
+fn rejects_missing_or_duplicate_frame_members() {
+    let mut notebook = sample_notebook();
+    notebook.frames[0].members.push("f_missing".to_string());
+    let error = xml::to_string(&notebook).expect_err("missing member");
+    assert!(error.to_string().contains("f_missing"), "{error}");
+
+    let mut notebook = sample_notebook();
+    notebook.frames.push(Frame {
+        id: "fr_other".to_string(),
+        title: "另一个区域".to_string(),
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        members: vec!["f_note".to_string()],
+    });
+    let error = xml::to_string(&notebook).expect_err("duplicate ownership");
+    assert!(error.to_string().contains("同属两个区域"), "{error}");
 }
 
 #[test]
@@ -150,7 +232,7 @@ fn self_hosted_notebook_is_valid_and_round_trips() {
             FaceKind::Image { path, .. } => Some(path.clone()),
             FaceKind::Pdf { path, .. } => Some(path.clone()),
             FaceKind::Web { snapshot, .. } => snapshot.clone(),
-            FaceKind::Note { .. } => None,
+            FaceKind::Macro { .. } | FaceKind::Note { .. } => None,
         };
         if let Some(path) = referenced {
             let resolved = workspace.resolve(&path).expect("resolve asset path");

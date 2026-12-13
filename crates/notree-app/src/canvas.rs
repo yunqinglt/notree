@@ -19,19 +19,107 @@ use notree_core::{
 
 use crate::{markdown, source, web};
 
-type SelectionHandler = Rc<dyn Fn(Option<Face>)>;
+type SelectionHandler = Rc<dyn Fn(Option<SelectedNode>)>;
 type DirtyHandler = Rc<dyn Fn(bool)>;
-type ActivateHandler = Rc<dyn Fn(Face)>;
+type ActivateHandler = Rc<dyn Fn(SelectedNode)>;
 type StatusHandler = Rc<dyn Fn(&str)>;
+type MacroHandler = Rc<dyn Fn(String, String)>;
+type LinePickHandler = Rc<dyn Fn(String, u32)>;
+type HistoryHandler = Rc<dyn Fn()>;
+
+/// 画布上的选中对象类别。面、区域、连线共用一套选择与检查器。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneSelection {
+    Face(String),
+    Frame(String),
+    Connector(String),
+}
+
+impl SceneSelection {
+    pub fn id(&self) -> &str {
+        match self {
+            SceneSelection::Face(id)
+            | SceneSelection::Frame(id)
+            | SceneSelection::Connector(id) => id,
+        }
+    }
+
+    pub fn kind_key(&self) -> &'static str {
+        match self {
+            SceneSelection::Face(_) => "face",
+            SceneSelection::Frame(_) => "frame",
+            SceneSelection::Connector(_) => "connector",
+        }
+    }
+}
+
+/// 传给检查器的选中对象快照。
+#[derive(Clone, Debug)]
+pub enum SelectedNode {
+    Face(Face),
+    Frame(notree_core::Frame),
+    Connector(Connector),
+}
+
+impl SelectedNode {
+    pub fn selection(&self) -> SceneSelection {
+        match self {
+            SelectedNode::Face(face) => SceneSelection::Face(face.id.clone()),
+            SelectedNode::Frame(frame) => SceneSelection::Frame(frame.id.clone()),
+            SelectedNode::Connector(connector) => SceneSelection::Connector(connector.id.clone()),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            SelectedNode::Face(face) => &face.id,
+            SelectedNode::Frame(frame) => &frame.id,
+            SelectedNode::Connector(connector) => &connector.id,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            SelectedNode::Face(face) => &face.title,
+            SelectedNode::Frame(frame) => &frame.title,
+            SelectedNode::Connector(connector) => connector.label.as_deref().unwrap_or("连线"),
+        }
+    }
+}
 
 pub(crate) struct DragState {
     mode: DragMode,
 }
 
 pub(crate) enum DragMode {
-    Pan { start_pan: (f64, f64) },
-    MoveFace { id: String, origin: Rect },
-    ResizeFace { id: String, origin: Rect },
+    Pan {
+        start_pan: (f64, f64),
+    },
+    MoveFace {
+        id: String,
+        origin: Rect,
+    },
+    MoveFrame {
+        id: String,
+        origin: Rect,
+        members: Vec<(String, Rect)>,
+    },
+    ResizeFace {
+        id: String,
+        origin: Rect,
+    },
+    SelectCode {
+        face_id: String,
+        start_point: Point,
+        anchor_line: u32,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct CodeTextSelection {
+    face_id: String,
+    start_line: u32,
+    end_line: u32,
 }
 
 #[derive(Clone)]
@@ -48,7 +136,7 @@ pub(crate) struct PendingConnector {
 
 #[derive(Clone)]
 pub(crate) struct LineRefInfo {
-    target_face: String,
+    target_id: String,
     tooltip: String,
 }
 
@@ -133,7 +221,7 @@ mod imp {
         pub(crate) pan_x: Cell<f64>,
         pub(crate) pan_y: Cell<f64>,
         pub(crate) zoom: Cell<f64>,
-        pub(crate) selected: RefCell<Option<String>>,
+        pub(crate) selected: RefCell<Option<SceneSelection>>,
         pub(crate) drag: RefCell<Option<DragState>>,
         pub(crate) pointer: Cell<(f64, f64)>,
         pub(crate) needs_fit: Cell<bool>,
@@ -142,9 +230,13 @@ mod imp {
         pub(crate) web_pages: RefCell<HashMap<String, WebFetchState>>,
         pub(crate) code_cache: RefCell<HashMap<String, CodeSlice>>,
         pub(crate) highlight_cache: RefCell<HashMap<String, Rc<Vec<source::StyledLine>>>>,
+        pub(crate) code_selection: RefCell<Option<CodeTextSelection>>,
         pub(crate) selection_changed: RefCell<Option<SelectionHandler>>,
         pub(crate) dirty_changed: RefCell<Option<DirtyHandler>>,
-        pub(crate) face_activated: RefCell<Option<ActivateHandler>>,
+        pub(crate) node_activated: RefCell<Option<ActivateHandler>>,
+        pub(crate) macro_activated: RefCell<Option<MacroHandler>>,
+        pub(crate) source_line_pick: RefCell<Option<LinePickHandler>>,
+        pub(crate) history_changed: RefCell<Option<HistoryHandler>>,
         pub(crate) status_message: RefCell<Option<StatusHandler>>,
         pub(crate) pending_connector: RefCell<Option<PendingConnector>>,
         pub(crate) active_line: RefCell<Option<(String, u32)>>,
@@ -189,6 +281,64 @@ mod imp {
                 tooltip.set_text(Some(&info.tooltip));
                 return true;
             }
+            if self.code_copy_button_at(point).is_some() {
+                tooltip.set_text(Some("复制选中的源码行；未选择时复制整段源码"));
+                return true;
+            }
+            if let Some((title, command)) = self.macro_at(point) {
+                let text = if command.trim().is_empty() {
+                    format!("宏「{title}」未启用或命令为空；双击标题编辑")
+                } else {
+                    format!("宏「{title}」：{command}\n点击运行，执行前会确认")
+                };
+                tooltip.set_text(Some(&text));
+                return true;
+            }
+            let over_face = self.notebook.borrow().as_ref().is_some_and(|notebook| {
+                notebook.faces.iter().any(|face| face.rect.contains(point))
+            });
+            if !over_face && let Some(id) = self.frame_at(point) {
+                let summary = {
+                    let notebook = self.notebook.borrow();
+                    notebook
+                        .as_ref()
+                        .and_then(|notebook| notebook.frame(&id))
+                        .map(|frame| {
+                            if frame.members.is_empty() {
+                                format!("区域「{}」：双击或按 Enter 编辑", frame.title)
+                            } else {
+                                format!(
+                                    "区域「{}」：吸收 {} 个节点；双击或按 Enter 编辑",
+                                    frame.title,
+                                    frame.members.len()
+                                )
+                            }
+                        })
+                };
+                if let Some(summary) = summary {
+                    tooltip.set_text(Some(&summary));
+                    return true;
+                }
+            }
+            if !over_face && let Some(id) = self.connector_at(point) {
+                let label = {
+                    let notebook = self.notebook.borrow();
+                    notebook.as_ref().and_then(|notebook| {
+                        notebook
+                            .connectors
+                            .iter()
+                            .find(|connector| connector.id == id)
+                            .and_then(|connector| connector.label.clone())
+                    })
+                };
+                let text = if let Some(label) = label {
+                    format!("连线：{label}；双击编辑")
+                } else {
+                    "连线：双击编辑文本与样式".to_string()
+                };
+                tooltip.set_text(Some(&text));
+                return true;
+            }
             false
         }
 
@@ -202,16 +352,60 @@ mod imp {
             let selected = self.selected.borrow();
             let notebook = self.notebook.borrow();
             match (selected.as_ref(), notebook.as_ref()) {
-                (Some(id), Some(notebook)) => notebook.face(id).cloned(),
+                (Some(SceneSelection::Face(id)), Some(notebook)) => notebook.face(id).cloned(),
                 _ => None,
             }
         }
 
-        pub(crate) fn notify_selection(&self) {
-            let face = self.selected_face();
-            if let Some(handler) = self.selection_changed.borrow().clone() {
-                handler(face);
+        pub(crate) fn selected_frame(&self) -> Option<notree_core::Frame> {
+            let selected = self.selected.borrow();
+            let notebook = self.notebook.borrow();
+            match (selected.as_ref(), notebook.as_ref()) {
+                (Some(SceneSelection::Frame(id)), Some(notebook)) => notebook.frame(id).cloned(),
+                _ => None,
             }
+        }
+
+        pub(crate) fn selected_connector(&self) -> Option<Connector> {
+            let selected = self.selected.borrow();
+            let notebook = self.notebook.borrow();
+            match (selected.as_ref(), notebook.as_ref()) {
+                (Some(SceneSelection::Connector(id)), Some(notebook)) => notebook
+                    .connectors
+                    .iter()
+                    .find(|connector| &connector.id == id)
+                    .cloned(),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn selected_node(&self) -> Option<SelectedNode> {
+            if let Some(face) = self.selected_face() {
+                return Some(SelectedNode::Face(face));
+            }
+            if let Some(frame) = self.selected_frame() {
+                return Some(SelectedNode::Frame(frame));
+            }
+            self.selected_connector().map(SelectedNode::Connector)
+        }
+
+        pub(crate) fn notify_selection(&self) {
+            let node = self.selected_node();
+            if let Some(handler) = self.selection_changed.borrow().clone() {
+                handler(node);
+            }
+        }
+
+        pub(crate) fn notify_history(&self) {
+            if let Some(handler) = self.history_changed.borrow().clone() {
+                handler();
+            }
+        }
+
+        fn code_selection_range_for(&self, face_id: &str) -> Option<(u32, u32)> {
+            let selection = self.code_selection.borrow();
+            let selection = selection.as_ref()?;
+            (selection.face_id == face_id).then_some((selection.start_line, selection.end_line))
         }
 
         pub(crate) fn mark_dirty(&self) {
@@ -242,19 +436,84 @@ mod imp {
                 .iter()
                 .rev()
                 .find(|face| face.rect.contains(point))?;
+            self.code_line_in_face(face, point, true)
+                .map(|line| (face.id.clone(), line))
+        }
+
+        pub(crate) fn code_line_in_face(
+            &self,
+            face: &Face,
+            point: Point,
+            include_gutter: bool,
+        ) -> Option<u32> {
             let FaceKind::Code {
-                path, start, end, ..
+                path,
+                start,
+                end,
+                line_numbers,
+                ..
             } = &face.kind
             else {
                 return None;
             };
-            let body = Rect::new(
-                face.rect.x + 16.0,
-                face.rect.y + 60.0,
-                face.rect.width - 32.0,
-                face.rect.height - 76.0,
-            );
+            let body = code_body_rect(face);
             if !body.contains(point) {
+                return None;
+            }
+            let row_height = self.source_row_height();
+            let slice = self.code_slice(path, *start, *end).ok()?;
+            if row_height <= 0.0 {
+                return None;
+            }
+            let offset = point.y - body.y - 4.0;
+            if offset < 0.0 {
+                return None;
+            }
+            let row = (offset / row_height).floor() as usize;
+            if row >= slice.text.lines().count() {
+                return None;
+            }
+            if !include_gutter {
+                let context = self.obj().create_pango_context();
+                let font = markdown::code_font_description();
+                let gutter = code_gutter_width(&context, &font, &slice, *line_numbers)?;
+                if point.x < body.x + gutter + 10.0 {
+                    return None;
+                }
+            }
+            Some(slice.first_line + row as u32)
+        }
+
+        pub(crate) fn code_gutter_line_at(&self, point: Point) -> Option<(String, u32)> {
+            if self.zoom.get() < 0.35 {
+                return None;
+            }
+            let notebook = self.notebook.borrow();
+            let notebook = notebook.as_ref()?;
+            let face = notebook
+                .faces
+                .iter()
+                .rev()
+                .find(|face| face.rect.contains(point))?;
+            let FaceKind::Code {
+                path,
+                start,
+                end,
+                line_numbers,
+                ..
+            } = &face.kind
+            else {
+                return None;
+            };
+            let body = code_body_rect(face);
+            if !body.contains(point) {
+                return None;
+            }
+            let context = self.obj().create_pango_context();
+            let font = markdown::code_font_description();
+            let slice = self.code_slice(path, *start, *end).ok()?;
+            let gutter = code_gutter_width(&context, &font, &slice, *line_numbers)?;
+            if point.x > body.x + gutter {
                 return None;
             }
             let row_height = self.source_row_height();
@@ -263,12 +522,30 @@ mod imp {
                 return None;
             }
             let row = (offset / row_height).floor() as usize;
-            let slice = self.code_slice(path, *start, *end).ok()?;
-            let line_count = slice.text.lines().count();
-            if row >= line_count {
+            if row >= slice.text.lines().count() {
                 return None;
             }
             Some((face.id.clone(), slice.first_line + row as u32))
+        }
+
+        /// 拖选时把指针限制到最近的有效行，允许拖到源码面之外继续扩展。
+        pub(crate) fn code_line_clamped(&self, face: &Face, point: Point) -> Option<u32> {
+            let FaceKind::Code {
+                path, start, end, ..
+            } = &face.kind
+            else {
+                return None;
+            };
+            let slice = self.code_slice(path, *start, *end).ok()?;
+            let line_count = slice.text.lines().count();
+            if line_count == 0 {
+                return None;
+            }
+            let body = code_body_rect(face);
+            let row_height = self.source_row_height();
+            let row = (((point.y - body.y - 4.0) / row_height).floor() as i64)
+                .clamp(0, line_count as i64 - 1) as u32;
+            Some(slice.first_line + row)
         }
 
         pub(crate) fn line_ref_at(&self, point: Point) -> Option<LineRefInfo> {
@@ -343,6 +620,79 @@ mod imp {
             None
         }
 
+        pub(crate) fn code_copy_button_at(&self, point: Point) -> Option<String> {
+            let notebook = self.notebook.borrow();
+            let notebook = notebook.as_ref()?;
+            notebook.faces.iter().rev().find_map(|face| {
+                (matches!(face.kind, FaceKind::Code { .. })
+                    && code_copy_button_rect(face).contains(point))
+                .then(|| face.id.clone())
+            })
+        }
+
+        pub(crate) fn macro_at(&self, point: Point) -> Option<(String, String)> {
+            let notebook = self.notebook.borrow();
+            let notebook = notebook.as_ref()?;
+            let face = notebook
+                .faces
+                .iter()
+                .rev()
+                .find(|face| face.rect.contains(point))?;
+            let FaceKind::Macro { enabled, command } = &face.kind else {
+                return None;
+            };
+            macro_button_rect(face).contains(point).then(|| {
+                (
+                    face.title.clone(),
+                    if *enabled {
+                        command.clone()
+                    } else {
+                        String::new()
+                    },
+                )
+            })
+        }
+
+        pub(crate) fn frame_at(&self, point: Point) -> Option<String> {
+            let notebook = self.notebook.borrow();
+            notebook
+                .as_ref()?
+                .frames
+                .iter()
+                .rev()
+                .find_map(|frame| frame.rect.contains(point).then(|| frame.id.clone()))
+        }
+
+        pub(crate) fn node_at(&self, point: Point) -> Option<SceneSelection> {
+            let notebook = self.notebook.borrow();
+            let notebook = notebook.as_ref()?;
+            if let Some(face) = notebook
+                .faces
+                .iter()
+                .rev()
+                .find(|face| face.rect.contains(point))
+            {
+                return Some(SceneSelection::Face(face.id.clone()));
+            }
+            notebook
+                .frames
+                .iter()
+                .rev()
+                .find(|frame| frame.rect.contains(point))
+                .map(|frame| SceneSelection::Frame(frame.id.clone()))
+        }
+
+        pub(crate) fn connector_at(&self, point: Point) -> Option<String> {
+            let notebook = self.notebook.borrow();
+            let notebook = notebook.as_ref()?;
+            let zoom = self.zoom.get().max(0.0001);
+            let tolerance = (9.0 / zoom).max(5.0);
+            notebook.connectors.iter().rev().find_map(|connector| {
+                let (start, end) = connector_geometry(notebook, connector)?;
+                (distance_to_segment(point, start, end) <= tolerance).then(|| connector.id.clone())
+            })
+        }
+
         fn snapshot_scene(&self, snapshot: &gtk::Snapshot) {
             let width = self.obj().width() as f64;
             let height = self.obj().height() as f64;
@@ -384,7 +734,7 @@ mod imp {
             );
 
             let status = format!(
-                "{}{} 个面 · {:.0}% · 拖动标题栏移动 · 双击编辑 · 空格/中键平移 · Ctrl+Z 撤销 · Ctrl+S 保存",
+                "{}{} 个面 · {:.0}% · 拖动标题栏移动 · 双击/Enter 编辑 · 空格/中键平移 · Ctrl+Z 撤销 · Ctrl+S 保存",
                 if self.dirty.get() {
                     "未保存 · "
                 } else {
@@ -420,8 +770,18 @@ mod imp {
             let _ = cr.save();
             cr.translate(pan_x, pan_y);
             cr.scale(zoom, zoom);
-            draw_frames(&cr, notebook, context, palette, cull);
-            draw_connectors(&cr, notebook, context, palette, cull, detailed);
+            let selected = self.selected.borrow();
+            draw_frames(&cr, notebook, context, palette, cull, selected.as_ref());
+            draw_connectors(
+                &cr,
+                notebook,
+                context,
+                palette,
+                cull,
+                detailed,
+                selected.as_ref(),
+            );
+            drop(selected);
             let _ = cr.restore();
 
             self.draw_faces(
@@ -451,11 +811,16 @@ mod imp {
                 if !rects_intersect(face.rect, visible) {
                     continue;
                 }
-                let is_selected = selected.as_deref() == Some(face.id.as_str());
+                let is_selected = matches!(
+                    selected.as_ref(),
+                    Some(SceneSelection::Face(id)) if id == &face.id
+                );
                 let line_refs = line_refs_for_face(notebook, &face.id);
                 let source_links = source_links_for_face(notebook, &face.id);
                 let has_jump = !source_links.is_empty();
-                let header_width = face.rect.width - 32.0 - if has_jump { 30.0 } else { 0.0 };
+                let has_copy = matches!(face.kind, FaceKind::Code { .. });
+                let has_action = has_jump || has_copy;
+                let header_width = face.rect.width - 32.0 - if has_action { 30.0 } else { 0.0 };
 
                 let face_screen = Rect::new(
                     face.rect.x * zoom + pan_x,
@@ -533,6 +898,8 @@ mod imp {
 
                 if has_jump {
                     draw_source_link_button(cr, context, face, palette);
+                } else if has_copy {
+                    draw_copy_button(cr, context, face, palette);
                 }
 
                 let body_x = face.rect.x + 16.0;
@@ -569,6 +936,7 @@ mod imp {
                                 .as_ref()
                                 .filter(|(focused_face, _)| focused_face == &face.id)
                                 .map(|(_, line)| *line),
+                            self.code_selection_range_for(&face.id),
                             palette,
                         ),
                         FaceKind::Image { .. } | FaceKind::Pdf { .. } | FaceKind::Web { .. } => {
@@ -580,6 +948,15 @@ mod imp {
                                 palette,
                             );
                         }
+                        FaceKind::Macro { enabled, command } => draw_macro_button(
+                            cr,
+                            context,
+                            face,
+                            *enabled,
+                            command,
+                            Rect::new(body_x, body_y, body_width, body_height),
+                            palette,
+                        ),
                     }
                 }
 
@@ -603,7 +980,7 @@ mod imp {
             }
         }
 
-        fn code_slice(
+        pub(crate) fn code_slice(
             &self,
             path: &str,
             start: Option<u32>,
@@ -662,6 +1039,7 @@ mod imp {
             area: Rect,
             line_refs: &HashMap<u32, LineRefInfo>,
             focused_line: Option<u32>,
+            selection: Option<(u32, u32)>,
             palette: &Palette,
         ) {
             let slice = match self.code_slice(path, start, end) {
@@ -695,19 +1073,16 @@ mod imp {
             let row_height = ((metrics.ascent() + metrics.descent()) as f64 / pango::SCALE as f64
                 + 3.0)
                 .max(10.0);
-            let digit_width = {
-                let layout = mono_layout(context, "0", &font);
-                layout.pixel_size().0 as f64
-            };
-            let last_number = match line_numbers {
-                LineNumberMode::Absolute => {
-                    slice.first_line as usize + lines.len().saturating_sub(1)
-                }
-                LineNumberMode::Relative => lines.len().max(1),
-            };
-            let digits = last_number.max(1).to_string().len().max(3);
-            let gutter_width = (digit_width * digits as f64 + 20.0).clamp(46.0, 110.0);
+            let gutter_width =
+                code_gutter_width(context, &font, &slice, line_numbers).unwrap_or(46.0);
             let code_x = area.x + gutter_width + 10.0;
+            let selection = selection
+                .map(|(start, end)| (start.min(end), start.max(end)))
+                .filter(|(start, end)| {
+                    let first = slice.first_line;
+                    let last = slice.first_line + lines.len().saturating_sub(1) as u32;
+                    *end >= first && *start <= last
+                });
 
             let _ = cr.save();
             cr.rectangle(area.x, area.y, area.width, area.height);
@@ -733,6 +1108,13 @@ mod imp {
                 let y = area.y + top_padding + index as f64 * row_height;
                 let absolute_line = slice.first_line + index as u32;
                 let is_ref = line_refs.contains_key(&absolute_line);
+                let is_selected = selection
+                    .is_some_and(|(start, end)| absolute_line >= start && absolute_line <= end);
+                if is_selected {
+                    set_color(cr, &with_alpha(&palette.accent, 0.32));
+                    cr.rectangle(area.x, y, area.width, row_height);
+                    let _ = cr.fill();
+                }
                 if is_ref || focused_line == Some(absolute_line) {
                     let alpha = if focused_line == Some(absolute_line) {
                         0.24
@@ -877,7 +1259,9 @@ mod imp {
                         .map(|snapshot| self.image_texture(snapshot)),
                     fetch: self.ensure_web_fetch(url),
                 },
-                FaceKind::Note { .. } | FaceKind::Code { .. } => FaceMedia::None,
+                FaceKind::Note { .. } | FaceKind::Code { .. } | FaceKind::Macro { .. } => {
+                    FaceMedia::None
+                }
             }
         }
 
@@ -1169,12 +1553,16 @@ impl NotreeCanvas {
         *imp.pending_connector.borrow_mut() = None;
         *imp.active_line.borrow_mut() = None;
         *imp.focused_line.borrow_mut() = None;
+        *imp.code_selection.borrow_mut() = None;
         imp.textures.borrow_mut().clear();
         imp.code_cache.borrow_mut().clear();
         imp.highlight_cache.borrow_mut().clear();
+        imp.undo_stack.borrow_mut().clear();
+        imp.redo_stack.borrow_mut().clear();
         imp.dirty.set(false);
         imp.needs_fit.set(true);
         imp.notify_selection();
+        imp.notify_history();
         if let Some(handler) = imp.dirty_changed.borrow().clone() {
             handler(false);
         }
@@ -1193,9 +1581,13 @@ impl NotreeCanvas {
         self.imp().selected_face()
     }
 
-    pub fn set_selection_changed_handler(&self, handler: impl Fn(Option<Face>) + 'static) {
-        let handler: Rc<dyn Fn(Option<Face>)> = Rc::new(handler);
-        handler(self.imp().selected_face());
+    pub fn selected_node(&self) -> Option<SelectedNode> {
+        self.imp().selected_node()
+    }
+
+    pub fn set_selection_changed_handler(&self, handler: impl Fn(Option<SelectedNode>) + 'static) {
+        let handler: Rc<dyn Fn(Option<SelectedNode>)> = Rc::new(handler);
+        handler(self.imp().selected_node());
         *self.imp().selection_changed.borrow_mut() = Some(handler);
     }
 
@@ -1205,12 +1597,46 @@ impl NotreeCanvas {
         *self.imp().dirty_changed.borrow_mut() = Some(handler);
     }
 
-    pub fn set_face_activated_handler(&self, handler: impl Fn(Face) + 'static) {
-        *self.imp().face_activated.borrow_mut() = Some(Rc::new(handler));
+    pub fn set_node_activated_handler(&self, handler: impl Fn(SelectedNode) + 'static) {
+        *self.imp().node_activated.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    pub fn set_macro_handler(&self, handler: impl Fn(String, String) + 'static) {
+        *self.imp().macro_activated.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    pub fn set_source_line_pick_handler(&self, handler: impl Fn(String, u32) + 'static) {
+        *self.imp().source_line_pick.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    pub fn set_history_changed_handler(&self, handler: impl Fn() + 'static) {
+        let handler: Rc<dyn Fn()> = Rc::new(handler);
+        handler();
+        *self.imp().history_changed.borrow_mut() = Some(handler);
     }
 
     pub fn set_status_handler(&self, handler: impl Fn(&str) + 'static) {
         *self.imp().status_message.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    /// 用键盘打开当前选中对象的检查器；返回是否有可编辑对象。
+    pub fn activate_selected(&self) -> bool {
+        let Some(node) = self.imp().selected_node() else {
+            return false;
+        };
+        let Some(handler) = self.imp().node_activated.borrow().clone() else {
+            return false;
+        };
+        handler(node);
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.imp().undo_stack.borrow().is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.imp().redo_stack.borrow().is_empty()
     }
 
     fn notify_status(&self, message: &str) {
@@ -1262,14 +1688,14 @@ impl NotreeCanvas {
         }
 
         self.imp().highlight_cache.borrow_mut().clear();
-        self.set_selected(Some(id.clone()));
+        self.set_selected(Some(SceneSelection::Face(id.clone())));
         self.imp().mark_dirty();
         self.notify_status("已添加面");
         self.queue_draw();
         Some(id)
     }
 
-    /// 在视口中心新增一个区域（区域画在面之后，仅作视觉分组）。
+    /// 在视口中心新增一个区域；双击区域可设置标题并吸收面。
     pub fn add_frame(&self, title: impl Into<String>, width: f64, height: f64) -> Option<String> {
         let center = self.viewport_center();
         let notebook = self.imp().notebook.borrow().clone()?;
@@ -1287,10 +1713,12 @@ impl NotreeCanvas {
                     width.max(240.0),
                     height.max(160.0),
                 ),
+                members: Vec::new(),
             });
         }
 
         self.imp().mark_dirty();
+        self.set_selected(Some(SceneSelection::Frame(id.clone())));
         self.notify_status("已添加区域");
         self.queue_draw();
         Some(id)
@@ -1309,30 +1737,136 @@ impl NotreeCanvas {
         true
     }
 
+    /// 复制源码面的整段代码，或当前拖选的行；供标题栏复制按钮使用。
+    pub fn copy_code_face(&self, face_id: &str) -> bool {
+        let selection = self
+            .imp()
+            .code_selection
+            .borrow()
+            .clone()
+            .filter(|selection| selection.face_id == face_id)
+            .map(|selection| (selection.start_line, selection.end_line));
+        let Some(notebook) = self.imp().notebook.borrow().clone() else {
+            return false;
+        };
+        let Some(face) = notebook.face(face_id).cloned() else {
+            return false;
+        };
+        let FaceKind::Code {
+            path, start, end, ..
+        } = &face.kind
+        else {
+            return false;
+        };
+        let Ok(slice) = self.imp().code_slice(path, *start, *end) else {
+            return false;
+        };
+        let lines: Vec<&str> = slice.text.lines().collect();
+        let first_absolute = slice.first_line;
+        let last_absolute = slice.first_line + lines.len().saturating_sub(1) as u32;
+        let (from, to) = selection
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .unwrap_or((first_absolute, last_absolute));
+        let from = from.max(first_absolute);
+        let to = to.min(last_absolute);
+        if from > to {
+            return false;
+        }
+        let start_index = (from - first_absolute) as usize;
+        let end_index = (to - first_absolute) as usize;
+        if start_index >= lines.len() || end_index >= lines.len() {
+            return false;
+        }
+        let mut text = lines[start_index..=end_index].join("\n");
+        text.push('\n');
+        self.display().clipboard().set_text(&text);
+        let count = end_index - start_index + 1;
+        self.notify_status(&format!("已复制 {count} 行源码"));
+        true
+    }
+
+    /// 优先复制源码拖选，否则复制当前选中的面 XML。
+    pub fn copy_code_selection(&self) -> Option<usize> {
+        let selection = self.imp().code_selection.borrow().clone()?;
+        let from = selection.start_line.min(selection.end_line);
+        let to = selection.start_line.max(selection.end_line);
+        let notebook = self.imp().notebook.borrow().clone()?;
+        let face = notebook.face(&selection.face_id)?;
+        let FaceKind::Code {
+            path, start, end, ..
+        } = &face.kind
+        else {
+            return None;
+        };
+        let slice = self.imp().code_slice(path, *start, *end).ok()?;
+        let lines: Vec<&str> = slice.text.lines().collect();
+        let first = slice.first_line;
+        let last = slice.first_line + lines.len().saturating_sub(1) as u32;
+        let from = from.max(first);
+        let to = to.min(last);
+        if from > to {
+            return None;
+        }
+        let start_index = (from - first) as usize;
+        let end_index = (to - first) as usize;
+        if start_index >= lines.len() || end_index >= lines.len() {
+            return None;
+        }
+        let mut text = lines[start_index..=end_index].join("\n");
+        text.push('\n');
+        self.display().clipboard().set_text(&text);
+        Some(end_index - start_index + 1)
+    }
+
     pub fn delete_selected(&self) -> bool {
-        let Some(id) = self.imp().selected.borrow().clone() else {
+        let Some(selection) = self.imp().selected.borrow().clone() else {
             return false;
         };
         let notebook = self.imp().notebook.borrow().clone();
         let Some(notebook) = notebook else {
             return false;
         };
-        if notebook.face(&id).is_none() {
+        let exists = match &selection {
+            SceneSelection::Face(id) => notebook.face(id).is_some(),
+            SceneSelection::Frame(id) => notebook.frame(id).is_some(),
+            SceneSelection::Connector(id) => notebook
+                .connectors
+                .iter()
+                .any(|connector| &connector.id == id),
+        };
+        if !exists {
             return false;
         }
 
         self.push_undo_checkpoint();
         if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut() {
-            notebook.faces.retain(|face| face.id != id);
-            notebook
-                .connectors
-                .retain(|connector| connector.from.face != id && connector.to.face != id);
+            match &selection {
+                SceneSelection::Face(id) => {
+                    notebook.faces.retain(|face| &face.id != id);
+                    notebook
+                        .connectors
+                        .retain(|connector| &connector.from.face != id && &connector.to.face != id);
+                    for frame in &mut notebook.frames {
+                        frame.members.retain(|member| member != id);
+                    }
+                }
+                SceneSelection::Frame(id) => {
+                    notebook.frames.retain(|frame| &frame.id != id);
+                    notebook
+                        .connectors
+                        .retain(|connector| &connector.from.face != id && &connector.to.face != id);
+                }
+                SceneSelection::Connector(id) => {
+                    notebook.connectors.retain(|connector| &connector.id != id);
+                }
+            }
         }
 
         *self.imp().selected.borrow_mut() = None;
         *self.imp().pending_connector.borrow_mut() = None;
         *self.imp().active_line.borrow_mut() = None;
         *self.imp().focused_line.borrow_mut() = None;
+        *self.imp().code_selection.borrow_mut() = None;
         self.imp().highlight_cache.borrow_mut().clear();
         self.imp().mark_dirty();
         self.imp().notify_selection();
@@ -1355,7 +1889,7 @@ impl NotreeCanvas {
         }
 
         self.imp().highlight_cache.borrow_mut().clear();
-        self.set_selected(Some(id.clone()));
+        self.set_selected(Some(SceneSelection::Face(id.clone())));
         self.imp().mark_dirty();
         self.queue_draw();
         Some(id)
@@ -1388,12 +1922,190 @@ impl NotreeCanvas {
 
         if let Some(id) = first_id {
             self.imp().highlight_cache.borrow_mut().clear();
-            self.set_selected(Some(id));
+            self.set_selected(Some(SceneSelection::Face(id)));
             self.imp().mark_dirty();
             self.queue_draw();
             self.notify_status(&format!("已粘贴 {pasted} 个面"));
         }
         Ok(pasted)
+    }
+
+    pub fn update_macro(&self, face_id: &str, enabled: bool, command: &str) -> bool {
+        let mut changed = false;
+        if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut()
+            && let Some(face) = notebook.face_mut(face_id)
+            && let FaceKind::Macro {
+                enabled: current_enabled,
+                command: current_command,
+            } = &mut face.kind
+            && (*current_enabled != enabled || current_command != command)
+        {
+            *current_enabled = enabled;
+            *current_command = command.to_string();
+            changed = true;
+        }
+        if changed {
+            self.imp().mark_dirty();
+            self.queue_draw();
+        }
+        changed
+    }
+
+    pub fn update_frame_title(&self, frame_id: &str, title: &str) -> bool {
+        let title = title.trim();
+        if title.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut()
+            && let Some(frame) = notebook
+                .frames
+                .iter_mut()
+                .find(|frame| frame.id == frame_id)
+            && frame.title != title
+        {
+            frame.title = title.to_string();
+            changed = true;
+        }
+        if changed {
+            self.imp().mark_dirty();
+            self.queue_draw();
+        }
+        changed
+    }
+
+    /// 设置区域的吸收面列表；同一个面只会属于一个区域。
+    pub fn set_frame_members(&self, frame_id: &str, members: Vec<String>) -> bool {
+        let notebook_snapshot = self.imp().notebook.borrow().clone();
+        let Some(notebook) = notebook_snapshot.as_ref() else {
+            return false;
+        };
+        if notebook.frame(frame_id).is_none() {
+            return false;
+        }
+        let mut requested = Vec::new();
+        for member in members {
+            if member == frame_id
+                || notebook.face(&member).is_none()
+                || requested.iter().any(|existing| existing == &member)
+            {
+                continue;
+            }
+            requested.push(member);
+        }
+
+        let current = notebook
+            .frame(frame_id)
+            .map(|frame| frame.members.clone())
+            .unwrap_or_default();
+        if current == requested {
+            return false;
+        }
+        // 只有“新增吸收”触发一次平铺；之后用户拖动节点不会被强制回位。
+        let absorbed_new = requested
+            .iter()
+            .any(|member| !current.iter().any(|existing| existing == member));
+
+        let mut changed = false;
+        if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut() {
+            for frame in &mut notebook.frames {
+                if frame.id == frame_id {
+                    frame.members = requested.clone();
+                    changed = true;
+                } else {
+                    let before = frame.members.len();
+                    frame.members.retain(|member| !requested.contains(member));
+                    changed |= frame.members.len() != before;
+                }
+            }
+            if changed && absorbed_new {
+                tile_frame_members(notebook, frame_id);
+            }
+        }
+        if changed {
+            self.imp().mark_dirty();
+            self.queue_draw();
+            self.notify_status(&format!(
+                "区域「{}」吸收了 {} 个节点",
+                notebook_snapshot
+                    .as_ref()
+                    .and_then(|notebook| notebook.frame(frame_id))
+                    .map(|frame| frame.title.clone())
+                    .unwrap_or_default(),
+                requested.len()
+            ));
+        }
+        changed
+    }
+
+    pub fn update_connector(&self, connector_id: &str, label: &str, kind: ConnectorKind) -> bool {
+        let label = label.trim();
+        let label = (!label.is_empty()).then(|| label.to_string());
+        let mut changed = false;
+        if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut()
+            && let Some(connector) = notebook
+                .connectors
+                .iter_mut()
+                .find(|connector| connector.id == connector_id)
+            && (connector.label != label || connector.kind != kind)
+        {
+            connector.label = label;
+            connector.kind = kind;
+            changed = true;
+        }
+        if changed {
+            self.imp().mark_dirty();
+            self.queue_draw();
+        }
+        changed
+    }
+
+    /// 从源码行建立一条到资源面或区域的高亮引用。
+    pub fn create_line_reference(&self, source_id: &str, line: u32, target_id: &str) -> bool {
+        if source_id == target_id {
+            return false;
+        }
+        let snapshot = self.imp().notebook.borrow().clone();
+        let Some(notebook) = snapshot.as_ref() else {
+            return false;
+        };
+        let Some(source_face) = notebook.face(source_id) else {
+            return false;
+        };
+        let FaceKind::Code { start, end, .. } = &source_face.kind else {
+            return false;
+        };
+        if notebook.node_title(target_id).is_none() {
+            return false;
+        }
+        let line = line.clamp(start.unwrap_or(1), end.unwrap_or(u32::MAX).max(1));
+
+        self.push_undo_checkpoint();
+        let id = unique_id(notebook, "c");
+        if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut() {
+            notebook.connectors.push(Connector {
+                id,
+                kind: ConnectorKind::Arrow,
+                from: Endpoint {
+                    face: source_id.to_string(),
+                    anchor: Some(Anchor::Line(line)),
+                },
+                to: Endpoint {
+                    face: target_id.to_string(),
+                    anchor: None,
+                },
+                label: None,
+            });
+        }
+        *self.imp().focused_line.borrow_mut() = Some((source_id.to_string(), line));
+        self.imp().mark_dirty();
+        self.queue_draw();
+        let title = notebook
+            .node_title(target_id)
+            .unwrap_or(target_id)
+            .to_string();
+        self.notify_status(&format!("已建立第 {line} 行到「{title}」的引用"));
+        true
     }
 
     pub fn update_web_url(&self, face_id: &str, url: &str) -> bool {
@@ -1468,10 +2180,12 @@ impl NotreeCanvas {
     pub fn clear_selection(&self) -> bool {
         let had_selection = self.imp().selected.borrow().is_some()
             || self.imp().pending_connector.borrow().is_some()
-            || self.imp().focused_line.borrow().is_some();
+            || self.imp().focused_line.borrow().is_some()
+            || self.imp().code_selection.borrow().is_some();
         *self.imp().pending_connector.borrow_mut() = None;
         *self.imp().active_line.borrow_mut() = None;
         *self.imp().focused_line.borrow_mut() = None;
+        *self.imp().code_selection.borrow_mut() = None;
         self.set_selected(None);
         had_selection
     }
@@ -1480,19 +2194,23 @@ impl NotreeCanvas {
         self.imp().zoom.get() * 100.0
     }
 
-    /// 进入连线模式：先选中的面作为起点，下一次点击另一个面完成连线。
+    /// 进入连线模式：先选中的面或区域作为起点，下一次点击另一个节点完成连线。
     pub fn begin_connector(&self) -> bool {
-        let Some(id) = self.imp().selected.borrow().clone() else {
-            self.notify_status("请先选择一个起点面");
+        let Some(selection) = self.imp().selected.borrow().clone() else {
+            self.notify_status("请先选择一个起点面或区域");
             return false;
         };
-        let anchor = self
-            .imp()
-            .active_line
-            .borrow()
-            .clone()
-            .filter(|(face_id, _)| face_id == &id)
-            .map(|(_, line)| line);
+        let id = selection.id().to_string();
+        let anchor = if matches!(selection, SceneSelection::Face(_)) {
+            self.imp()
+                .active_line
+                .borrow()
+                .clone()
+                .filter(|(face_id, _)| face_id == &id)
+                .map(|(_, line)| line)
+        } else {
+            None
+        };
         *self.imp().pending_connector.borrow_mut() = Some(PendingConnector {
             from: id.clone(),
             anchor,
@@ -1501,10 +2219,10 @@ impl NotreeCanvas {
             *self.imp().focused_line.borrow_mut() = Some((id, line));
             self.queue_draw();
             self.notify_status(&format!(
-                "连线模式：已锚定第 {line} 行；点击另一个面作为终点（Esc 取消）"
+                "连线模式：已锚定第 {line} 行；点击另一个面或区域作为终点（Esc 取消）"
             ));
         } else {
-            self.notify_status("连线模式：点击另一个面作为终点（Esc 取消）");
+            self.notify_status("连线模式：点击另一个面或区域作为终点（Esc 取消）");
         }
         true
     }
@@ -1516,12 +2234,15 @@ impl NotreeCanvas {
             return;
         };
 
-        let mut undo = imp.undo_stack.borrow_mut();
-        undo.push(notebook);
-        if undo.len() > 60 {
-            undo.remove(0);
+        {
+            let mut undo = imp.undo_stack.borrow_mut();
+            undo.push(notebook);
+            if undo.len() > 60 {
+                undo.remove(0);
+            }
+            imp.redo_stack.borrow_mut().clear();
         }
-        imp.redo_stack.borrow_mut().clear();
+        imp.notify_history();
     }
 
     pub fn undo(&self) -> bool {
@@ -1557,11 +2278,13 @@ impl NotreeCanvas {
         *imp.pending_connector.borrow_mut() = None;
         *imp.active_line.borrow_mut() = None;
         *imp.focused_line.borrow_mut() = None;
+        *imp.code_selection.borrow_mut() = None;
         imp.textures.borrow_mut().clear();
         imp.code_cache.borrow_mut().clear();
         imp.highlight_cache.borrow_mut().clear();
         imp.mark_dirty();
         imp.notify_selection();
+        imp.notify_history();
         self.queue_draw();
         true
     }
@@ -1630,8 +2353,9 @@ impl NotreeCanvas {
         imp.pan_x.set(width / 2.0 - center.x * zoom);
         imp.pan_y.set(height / 2.0 - center.y * zoom);
         *imp.focused_line.borrow_mut() = None;
+        *imp.code_selection.borrow_mut() = None;
 
-        self.set_selected(Some(face.id.clone()));
+        self.set_selected(Some(SceneSelection::Face(face.id.clone())));
         self.queue_draw();
     }
 
@@ -1670,8 +2394,55 @@ impl NotreeCanvas {
         imp.pan_x.set(width / 2.0 - face.rect.center().x * zoom);
         imp.pan_y.set(height / 2.0 - target_y * zoom);
         *imp.focused_line.borrow_mut() = Some((face.id.clone(), line));
-        self.set_selected(Some(face.id));
+        self.set_selected(Some(SceneSelection::Face(face.id)));
         self.queue_draw();
+    }
+
+    /// 把区域或其标题居中显示，并选中区域。
+    pub fn focus_frame(&self, frame_id: &str) {
+        let frame = {
+            let notebook = self.imp().notebook.borrow();
+            notebook
+                .as_ref()
+                .and_then(|notebook| notebook.frame(frame_id).cloned())
+        };
+        let Some(frame) = frame else {
+            return;
+        };
+        let width = self.width() as f64;
+        let height = self.height() as f64;
+        if width < 1.0 || height < 1.0 {
+            return;
+        }
+        let imp = self.imp();
+        let zoom = imp.zoom.get().max(0.9).clamp(0.06, 2.0);
+        let center = frame.rect.center();
+        imp.zoom.set(zoom);
+        imp.pan_x.set(width / 2.0 - center.x * zoom);
+        imp.pan_y.set(height / 2.0 - center.y * zoom);
+        *imp.focused_line.borrow_mut() = None;
+        *imp.code_selection.borrow_mut() = None;
+        self.set_selected(Some(SceneSelection::Frame(frame.id)));
+        self.queue_draw();
+    }
+
+    /// 跳转到面或区域（区域标题可作为源码行引用的目标）。
+    pub fn focus_node(&self, node_id: &str) {
+        let kind = {
+            let notebook = self.imp().notebook.borrow();
+            notebook.as_ref().map(|notebook| {
+                if notebook.face(node_id).is_some() {
+                    Some(true)
+                } else {
+                    notebook.frame(node_id).is_some().then_some(false)
+                }
+            })
+        };
+        match kind.flatten() {
+            Some(true) => self.focus_face(node_id),
+            Some(false) => self.focus_frame(node_id),
+            None => {}
+        }
     }
 
     fn jump_to_source_link(&self, link: &SourceLinkInfo) {
@@ -1693,13 +2464,12 @@ impl NotreeCanvas {
     fn jump_to_line_ref(&self, info: &LineRefInfo) {
         let title = {
             let notebook = self.imp().notebook.borrow();
-            notebook.as_ref().and_then(|notebook| {
-                notebook
-                    .face(&info.target_face)
-                    .map(|face| face.title.clone())
-            })
+            notebook
+                .as_ref()
+                .and_then(|notebook| notebook.node_title(&info.target_id))
+                .map(str::to_owned)
         };
-        self.focus_face(&info.target_face);
+        self.focus_node(&info.target_id);
         if let Some(title) = title {
             self.notify_status(&format!("已跳转到参考资料：{title}"));
         }
@@ -1834,14 +2604,14 @@ impl NotreeCanvas {
         self.add_controller(scroll);
     }
 
-    fn set_selected(&self, id: Option<String>) {
+    fn set_selected(&self, selection: Option<SceneSelection>) {
         let imp = self.imp();
         let changed = {
             let current = imp.selected.borrow();
-            current.as_deref() != id.as_deref()
+            current.as_ref() != selection.as_ref()
         };
         if changed {
-            *imp.selected.borrow_mut() = id;
+            *imp.selected.borrow_mut() = selection;
             imp.notify_selection();
             self.queue_draw();
         }
@@ -1854,16 +2624,19 @@ impl NotreeCanvas {
         }
 
         let point = self.to_scene(x, y);
-        let hit = self.face_at(point);
+        let control = state.contains(gdk::ModifierType::CONTROL_MASK);
 
         let pending = self.imp().pending_connector.borrow().clone();
         if let Some(source) = pending {
-            if let Some(target) = hit {
-                if target == source.from {
-                    self.notify_status("请选择起点之外的另一个面");
+            if let Some(target) = self.imp().node_at(point) {
+                if target.id() == source.from.as_str() {
+                    self.notify_status("请选择起点之外的另一个节点");
                 } else {
-                    let to_anchor = self.source_line_at_point(&target, point);
-                    self.finish_connector(&source, &target, to_anchor);
+                    let to_anchor = match &target {
+                        SceneSelection::Face(id) => self.source_line_at_point(id.as_str(), point),
+                        SceneSelection::Frame(_) | SceneSelection::Connector(_) => None,
+                    };
+                    self.finish_connector(&source, target.id(), to_anchor);
                 }
             } else {
                 *self.imp().pending_connector.borrow_mut() = None;
@@ -1877,34 +2650,99 @@ impl NotreeCanvas {
             return;
         }
 
-        if state.contains(gdk::ModifierType::CONTROL_MASK)
-            && let Some(info) = self.imp().line_ref_at(point)
-        {
+        if let Some(face_id) = self.imp().code_copy_button_at(point) {
+            self.set_selected(Some(SceneSelection::Face(face_id.clone())));
+            if !self.copy_code_face(&face_id) {
+                self.notify_status("没有可复制的源码");
+            }
+            return;
+        }
+
+        if let Some((title, command)) = self.imp().macro_at(point) {
+            let face_id = self.face_at(point);
+            if let Some(face_id) = face_id {
+                self.set_selected(Some(SceneSelection::Face(face_id)));
+            }
+            if command.trim().is_empty() {
+                self.notify_status("宏未启用或命令为空；双击标题在检查器中配置");
+            } else if let Some(handler) = self.imp().macro_activated.borrow().clone() {
+                handler(title, command);
+            }
+            return;
+        }
+
+        if control && let Some(info) = self.imp().line_ref_at(point) {
             self.jump_to_line_ref(&info);
             return;
         }
 
-        *self.imp().focused_line.borrow_mut() = None;
-        *self.imp().active_line.borrow_mut() = self
-            .imp()
-            .notebook
-            .borrow()
-            .as_ref()
-            .and_then(|notebook| self.imp().source_line_at(notebook, point));
-        self.set_selected(hit.clone());
+        if let Some((face_id, line)) = self.imp().code_gutter_line_at(point) {
+            self.set_selected(Some(SceneSelection::Face(face_id.clone())));
+            *self.imp().active_line.borrow_mut() = Some((face_id.clone(), line));
+            *self.imp().focused_line.borrow_mut() = Some((face_id.clone(), line));
+            *self.imp().code_selection.borrow_mut() = None;
+            if presses == 2 {
+                if let Some(handler) = self.imp().source_line_pick.borrow().clone() {
+                    handler(face_id, line);
+                } else {
+                    self.notify_status("没有可选的资源面");
+                }
+            } else {
+                self.notify_status(&format!("已选择第 {line} 行；双击行号可建立源码高亮引用"));
+            }
+            self.queue_draw();
+            return;
+        }
 
-        if presses == 2
-            && let Some(id) = hit
-            && let Some(face) = self
+        *self.imp().focused_line.borrow_mut() = None;
+        let face_hit = self.face_at(point);
+        let selection = if let Some(id) = &face_hit {
+            Some(SceneSelection::Face(id.clone()))
+        } else if let Some(id) = self.imp().connector_at(point) {
+            Some(SceneSelection::Connector(id))
+        } else {
+            self.imp().frame_at(point).map(SceneSelection::Frame)
+        };
+
+        *self.imp().active_line.borrow_mut() = match &selection {
+            Some(SceneSelection::Face(id)) => self
                 .imp()
                 .notebook
                 .borrow()
                 .as_ref()
-                .and_then(|notebook| notebook.face(&id))
-                .cloned()
-            && let Some(handler) = self.imp().face_activated.borrow().clone()
+                .and_then(|notebook| self.imp().source_line_at(notebook, point))
+                .filter(|(face_id, _)| face_id == id.as_str()),
+            _ => None,
+        };
+
+        if let Some(SceneSelection::Face(face_id)) = &selection {
+            let line = self
+                .imp()
+                .notebook
+                .borrow()
+                .as_ref()
+                .and_then(|notebook| notebook.face(face_id))
+                .and_then(|face| self.imp().code_line_in_face(face, point, false));
+            if let Some(line) = line {
+                *self.imp().code_selection.borrow_mut() = Some(CodeTextSelection {
+                    face_id: face_id.clone(),
+                    start_line: line,
+                    end_line: line,
+                });
+            } else {
+                *self.imp().code_selection.borrow_mut() = None;
+            }
+        } else {
+            *self.imp().code_selection.borrow_mut() = None;
+        }
+
+        self.set_selected(selection.clone());
+
+        if presses == 2
+            && let Some(node) = self.imp().selected_node()
+            && let Some(handler) = self.imp().node_activated.borrow().clone()
         {
-            handler(face);
+            handler(node);
         }
     }
 
@@ -1943,7 +2781,12 @@ impl NotreeCanvas {
         *self.imp().pending_connector.borrow_mut() = None;
         *self.imp().focused_line.borrow_mut() = None;
         self.imp().mark_dirty();
-        self.set_selected(Some(to.to_string()));
+        let selection = if notebook.frame(to).is_some() {
+            SceneSelection::Frame(to.to_string())
+        } else {
+            SceneSelection::Face(to.to_string())
+        };
+        self.set_selected(Some(selection));
         self.queue_draw();
         self.notify_status(if anchored {
             "已添加带行锚点的连线"
@@ -1974,7 +2817,7 @@ impl NotreeCanvas {
 
         if let Some((id, origin)) = self.resize_handle_at(point) {
             self.push_undo_checkpoint();
-            self.set_selected(Some(id.clone()));
+            self.set_selected(Some(SceneSelection::Face(id.clone())));
             *imp.drag.borrow_mut() = Some(DragState {
                 mode: DragMode::ResizeFace { id, origin },
             });
@@ -1992,12 +2835,12 @@ impl NotreeCanvas {
                 .cloned();
 
             if let Some(face) = face {
-                // 只有标题栏是“移动面”的抓取区；拖动正文按平移处理，
-                // 避免浏览画布时意外改变布局。
+                // 标题栏是移动抓取区。源码面正文还支持拖选行；其他面的
+                // 正文拖动继续用于浏览画布，避免意外改变布局。
                 if point.y <= face.rect.y + 52.0 {
                     let origin = face.rect;
                     self.push_undo_checkpoint();
-                    self.set_selected(Some(id.clone()));
+                    self.set_selected(Some(SceneSelection::Face(id.clone())));
                     *imp.drag.borrow_mut() = Some(DragState {
                         mode: DragMode::MoveFace { id, origin },
                     });
@@ -2005,14 +2848,83 @@ impl NotreeCanvas {
                     return;
                 }
 
-                self.set_selected(Some(id));
+                if let Some(line) = imp.code_line_in_face(&face, point, false) {
+                    *imp.code_selection.borrow_mut() = Some(CodeTextSelection {
+                        face_id: face.id.clone(),
+                        start_line: line,
+                        end_line: line,
+                    });
+                    *imp.active_line.borrow_mut() = Some((face.id.clone(), line));
+                    *imp.focused_line.borrow_mut() = None;
+                    self.set_selected(Some(SceneSelection::Face(face.id.clone())));
+                    *imp.drag.borrow_mut() = Some(DragState {
+                        mode: DragMode::SelectCode {
+                            face_id: face.id,
+                            start_point: point,
+                            anchor_line: line,
+                        },
+                    });
+                    self.queue_draw();
+                    return;
+                }
+
+                self.set_selected(Some(SceneSelection::Face(id)));
                 self.begin_pan_drag();
                 self.queue_draw();
                 return;
             }
         }
 
+        let selected_frame = match self.imp().selected.borrow().clone() {
+            Some(SceneSelection::Frame(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(frame_id) = selected_frame {
+            let frame = imp
+                .notebook
+                .borrow()
+                .as_ref()
+                .and_then(|notebook| notebook.frame(&frame_id))
+                .cloned();
+            if let Some(frame) = frame {
+                let members = imp
+                    .notebook
+                    .borrow()
+                    .as_ref()
+                    .map(|notebook| {
+                        frame
+                            .members
+                            .iter()
+                            .filter_map(|member| {
+                                notebook
+                                    .face(member)
+                                    .map(|face| (face.id.clone(), face.rect))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.push_undo_checkpoint();
+                *imp.drag.borrow_mut() = Some(DragState {
+                    mode: DragMode::MoveFrame {
+                        id: frame_id,
+                        origin: frame.rect,
+                        members,
+                    },
+                });
+                self.queue_draw();
+                return;
+            }
+        }
+
+        if let Some(connector) = imp.connector_at(point) {
+            self.set_selected(Some(SceneSelection::Connector(connector)));
+            self.begin_pan_drag();
+            self.queue_draw();
+            return;
+        }
+
         self.set_selected(None);
+        *imp.code_selection.borrow_mut() = None;
         self.begin_pan_drag();
         self.queue_draw();
     }
@@ -2021,6 +2933,9 @@ impl NotreeCanvas {
         let imp = self.imp();
         let zoom = imp.zoom.get().max(0.0001);
         let selected = imp.selected.borrow().clone()?;
+        let SceneSelection::Face(selected) = selected else {
+            return None;
+        };
         let notebook = imp.notebook.borrow();
         let face = notebook.as_ref()?.face(&selected)?;
         let rect = face.rect;
@@ -2055,6 +2970,28 @@ impl NotreeCanvas {
                     imp.mark_dirty();
                 }
             }
+            DragMode::MoveFrame {
+                id,
+                origin,
+                members,
+            } => {
+                let zoom = imp.zoom.get().max(0.0001);
+                let dx = offset_x / zoom;
+                let dy = offset_y / zoom;
+                if let Some(notebook) = imp.notebook.borrow_mut().as_mut() {
+                    if let Some(frame) = notebook.frames.iter_mut().find(|frame| &frame.id == id) {
+                        frame.rect.x = origin.x + dx;
+                        frame.rect.y = origin.y + dy;
+                    }
+                    for (member_id, member_origin) in members {
+                        if let Some(face) = notebook.face_mut(member_id) {
+                            face.rect.x = member_origin.x + dx;
+                            face.rect.y = member_origin.y + dy;
+                        }
+                    }
+                    imp.mark_dirty();
+                }
+            }
             DragMode::ResizeFace { id, origin } => {
                 let zoom = imp.zoom.get().max(0.0001);
                 if let Some(notebook) = imp.notebook.borrow_mut().as_mut()
@@ -2063,6 +3000,36 @@ impl NotreeCanvas {
                     face.rect.width = (origin.width + offset_x / zoom).max(180.0);
                     face.rect.height = (origin.height + offset_y / zoom).max(120.0);
                     imp.mark_dirty();
+                }
+            }
+            DragMode::SelectCode {
+                face_id,
+                start_point,
+                anchor_line,
+            } => {
+                let zoom = imp.zoom.get().max(0.0001);
+                let current = Point::new(
+                    start_point.x + offset_x / zoom,
+                    start_point.y + offset_y / zoom,
+                );
+                let line = imp
+                    .notebook
+                    .borrow()
+                    .as_ref()
+                    .and_then(|notebook| notebook.face(face_id))
+                    .and_then(|face| imp.code_line_clamped(face, current))
+                    .unwrap_or(*anchor_line);
+                if let Some(selection) = imp.code_selection.borrow_mut().as_mut()
+                    && selection.face_id == *face_id
+                {
+                    selection.start_line = *anchor_line;
+                    selection.end_line = line;
+                } else {
+                    *imp.code_selection.borrow_mut() = Some(CodeTextSelection {
+                        face_id: face_id.clone(),
+                        start_line: *anchor_line,
+                        end_line: line,
+                    });
                 }
             }
         }
@@ -2109,6 +3076,9 @@ impl NotreeCanvas {
         let point = self.to_scene(x, y);
         if self.imp().source_link_button_at(point).is_some()
             || self.imp().line_ref_at(point).is_some()
+            || self.imp().code_copy_button_at(point).is_some()
+            || self.imp().macro_at(point).is_some()
+            || self.imp().connector_at(point).is_some()
         {
             self.set_cursor_from_name(Some("pointer"));
             return;
@@ -2120,15 +3090,26 @@ impl NotreeCanvas {
         }
 
         if let Some(id) = self.face_at(point) {
-            let in_header = self
+            let face = self
                 .imp()
                 .notebook
                 .borrow()
                 .as_ref()
                 .and_then(|notebook| notebook.face(&id))
-                .map(|face| point.y <= face.rect.y + 52.0)
-                .unwrap_or(false);
-            self.set_cursor_from_name(Some(if in_header { "grab" } else { "default" }));
+                .cloned();
+            if let Some(face) = face {
+                if point.y <= face.rect.y + 52.0 {
+                    self.set_cursor_from_name(Some("grab"));
+                } else if matches!(face.kind, FaceKind::Code { .. })
+                    && self.imp().code_line_in_face(&face, point, false).is_some()
+                {
+                    self.set_cursor_from_name(Some("text"));
+                } else {
+                    self.set_cursor_from_name(Some("default"));
+                }
+            } else {
+                self.set_cursor_from_name(Some("default"));
+            }
         } else {
             self.set_cursor_from_name(Some("grab"));
         }
@@ -2303,30 +3284,58 @@ fn draw_frames(
     context: &pango::Context,
     palette: &Palette,
     visible: Rect,
+    selected: Option<&SceneSelection>,
 ) {
     for frame in &notebook.frames {
         if !rects_intersect(frame.rect, visible) {
             continue;
         }
+        let is_selected = matches!(
+            selected,
+            Some(SceneSelection::Frame(id)) if id == &frame.id
+        );
 
         let _ = cr.save();
         rounded_rect(cr, frame.rect, 14.0);
-        set_color(cr, &palette.frame_fill);
+        set_color(
+            cr,
+            &if is_selected {
+                with_alpha(&palette.accent, 0.09)
+            } else {
+                palette.frame_fill
+            },
+        );
         let _ = cr.fill_preserve();
-        set_color(cr, &palette.frame_border);
-        cr.set_line_width(1.5);
+        set_color(
+            cr,
+            if is_selected {
+                &palette.accent
+            } else {
+                &palette.frame_border
+            },
+        );
+        cr.set_line_width(if is_selected { 2.5 } else { 1.5 });
         cr.set_dash(&[8.0, 5.0], 0.0);
         let _ = cr.stroke();
         let _ = cr.restore();
 
+        let title = if frame.members.is_empty() {
+            frame.title.clone()
+        } else {
+            format!("{} · 吸收 {} 个节点", frame.title, frame.members.len())
+        };
         let layout =
-            markdown::one_line_layout(context, &frame.title, frame.rect.width - 28.0, 10.5, true);
+            markdown::one_line_layout(context, &title, frame.rect.width - 28.0, 10.5, true);
         show_layout(
             cr,
             &layout,
             frame.rect.x + 14.0,
             frame.rect.y + 10.0,
-            &palette.frame_text,
+            if is_selected {
+                &palette.accent
+            } else {
+                &palette.frame_text
+            },
         );
     }
 }
@@ -2338,32 +3347,52 @@ fn draw_connectors(
     palette: &Palette,
     visible: Rect,
     detailed: bool,
+    selected: Option<&SceneSelection>,
 ) {
     for connector in &notebook.connectors {
-        let Some(from) = notebook.face(&connector.from.face) else {
+        let Some(from_rect) = notebook.node_rect(&connector.from.face) else {
             continue;
         };
-        let Some(to) = notebook.face(&connector.to.face) else {
+        let Some(to_rect) = notebook.node_rect(&connector.to.face) else {
             continue;
         };
 
-        let start = border_point(from.rect, to.rect.center());
-        let end = border_point(to.rect, from.rect.center());
+        let start = border_point(from_rect, to_rect.center());
+        let end = border_point(to_rect, from_rect.center());
         let label = detailed.then_some(connector.label.as_deref()).flatten();
         let bounds = line_bounds(start, end, if label.is_some() { 180.0 } else { 32.0 });
         if !rects_intersect(bounds, visible) {
             continue;
         }
+        let is_selected = matches!(
+            selected,
+            Some(SceneSelection::Connector(id)) if id == &connector.id
+        );
 
         let _ = cr.save();
+        if is_selected {
+            set_color(cr, &with_alpha(&palette.accent, 0.24));
+            cr.set_line_width(7.0);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.move_to(start.x, start.y);
+            cr.line_to(end.x, end.y);
+            let _ = cr.stroke();
+        }
+
         set_color(cr, &palette.accent);
-        cr.set_line_width(2.2);
+        cr.set_line_width(if is_selected { 3.0 } else { 2.2 });
         cr.set_line_cap(cairo::LineCap::Round);
+        if connector.kind.is_dashed() {
+            cr.set_dash(&[10.0, 7.0], 0.0);
+        } else {
+            cr.set_dash(&[], 0.0);
+        }
         cr.move_to(start.x, start.y);
         cr.line_to(end.x, end.y);
         let _ = cr.stroke();
+        cr.set_dash(&[], 0.0);
 
-        if matches!(connector.kind, ConnectorKind::Arrow) {
+        if connector.kind.has_arrow() {
             let angle = (end.y - start.y).atan2(end.x - start.x);
             let size = 9.0;
             let (dir_x, dir_y) = (angle.cos(), angle.sin());
@@ -2475,6 +3504,13 @@ fn type_label(face: &Face) -> String {
         FaceKind::Image { .. } => "图片".to_string(),
         FaceKind::Pdf { page, .. } => format!("PDF · 第 {page} 页"),
         FaceKind::Web { .. } => "网页 · 直连抓取".to_string(),
+        FaceKind::Macro { enabled, .. } => {
+            if *enabled {
+                "宏 · 命令按钮".to_string()
+            } else {
+                "宏 · 未启用".to_string()
+            }
+        }
     }
 }
 
@@ -2490,15 +3526,15 @@ fn line_refs_for_face(notebook: &Notebook, face_id: &str) -> HashMap<u32, LineRe
             let Some(Anchor::Line(line)) = endpoint.anchor else {
                 continue;
             };
-            let Some(target) = notebook.face(&other.face) else {
+            let Some(title) = notebook.node_title(&other.face) else {
                 continue;
             };
-            if target.id == face_id {
+            if other.face == face_id {
                 continue;
             }
             refs.entry(line).or_insert_with(|| LineRefInfo {
-                target_face: target.id.clone(),
-                tooltip: format!("此行参考了{}", target.title),
+                target_id: other.face.clone(),
+                tooltip: format!("此行参考了{title}"),
             });
         }
     }
@@ -2547,6 +3583,124 @@ fn source_links_for_face(notebook: &Notebook, face_id: &str) -> Vec<SourceLinkIn
 
 fn jump_button_rect(face: &Face) -> Rect {
     Rect::new(face.rect.right() - 38.0, face.rect.y + 15.0, 24.0, 24.0)
+}
+
+fn code_copy_button_rect(face: &Face) -> Rect {
+    Rect::new(face.rect.right() - 38.0, face.rect.y + 15.0, 24.0, 24.0)
+}
+
+fn code_body_rect(face: &Face) -> Rect {
+    Rect::new(
+        face.rect.x + 16.0,
+        face.rect.y + 60.0,
+        face.rect.width - 32.0,
+        face.rect.height - 76.0,
+    )
+}
+
+fn macro_button_rect(face: &Face) -> Rect {
+    code_body_rect(face)
+}
+
+fn code_gutter_width(
+    context: &pango::Context,
+    font: &pango::FontDescription,
+    slice: &CodeSlice,
+    line_numbers: LineNumberMode,
+) -> Option<f64> {
+    let line_count = slice.text.lines().count().max(1);
+    let last_number = match line_numbers {
+        LineNumberMode::Absolute => slice.first_line as usize + line_count.saturating_sub(1),
+        LineNumberMode::Relative => line_count,
+    };
+    let digits = last_number.max(1).to_string().len().max(3);
+    let layout = mono_layout(context, "0", font);
+    let digit_width = layout.pixel_size().0 as f64;
+    (digit_width > 0.0).then(|| (digit_width * digits as f64 + 20.0).clamp(46.0, 110.0))
+}
+
+fn connector_geometry(notebook: &Notebook, connector: &Connector) -> Option<(Point, Point)> {
+    let from = notebook.node_rect(&connector.from.face)?;
+    let to = notebook.node_rect(&connector.to.face)?;
+    Some((
+        border_point(from, to.center()),
+        border_point(to, from.center()),
+    ))
+}
+
+fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let length_squared = dx * dx + dy * dy;
+    if length_squared <= f64::EPSILON {
+        return ((point.x - start.x).powi(2) + (point.y - start.y).powi(2)).sqrt();
+    }
+    let t =
+        (((point.x - start.x) * dx + (point.y - start.y) * dy) / length_squared).clamp(0.0, 1.0);
+    let nearest_x = start.x + t * dx;
+    let nearest_y = start.y + t * dy;
+    ((point.x - nearest_x).powi(2) + (point.y - nearest_y).powi(2)).sqrt()
+}
+
+/// 吸收动作发生时，对区域成员做一次网格平铺；这是单次布局，不是持续自动排版。
+fn tile_frame_members(notebook: &mut Notebook, frame_id: &str) {
+    let Some(index) = notebook
+        .frames
+        .iter()
+        .position(|frame| frame.id == frame_id)
+    else {
+        return;
+    };
+    let members = notebook.frames[index].members.clone();
+    let Some(count) = std::num::NonZeroUsize::new(members.len()) else {
+        return;
+    };
+    let columns = (count.get() as f64).sqrt().ceil() as usize;
+    let rows = count.get().div_ceil(columns);
+
+    let sizes: Vec<(String, f64, f64)> = members
+        .iter()
+        .filter_map(|member| {
+            notebook
+                .face(member)
+                .map(|face| (face.id.clone(), face.rect.width, face.rect.height))
+        })
+        .collect();
+    if sizes.is_empty() {
+        return;
+    }
+
+    let gap = 28.0;
+    let padding = 28.0;
+    let header = 48.0;
+    let cell_width = sizes.iter().map(|(_, width, _)| *width).fold(0.0, f64::max);
+    let cell_height = sizes
+        .iter()
+        .map(|(_, _, height)| *height)
+        .fold(0.0, f64::max);
+    let grid_width = columns as f64 * cell_width + (columns.saturating_sub(1)) as f64 * gap;
+    let grid_height = rows as f64 * cell_height + (rows.saturating_sub(1)) as f64 * gap;
+
+    {
+        let frame = &mut notebook.frames[index];
+        frame.rect.width = frame.rect.width.max(grid_width + padding * 2.0);
+        frame.rect.height = frame.rect.height.max(grid_height + header + padding * 2.0);
+    }
+    let frame = &notebook.frames[index];
+    let origin_x = frame.rect.x + ((frame.rect.width - grid_width) / 2.0).max(padding);
+    let origin_y =
+        frame.rect.y + header + ((frame.rect.height - header - grid_height) / 2.0).max(padding);
+
+    for (position, (member, width, height)) in sizes.iter().enumerate() {
+        let column = position % columns;
+        let row = position / columns;
+        if let Some(face) = notebook.face_mut(member) {
+            face.rect.x =
+                origin_x + column as f64 * (cell_width + gap) + (cell_width - width) / 2.0;
+            face.rect.y =
+                origin_y + row as f64 * (cell_height + gap) + (cell_height - height) / 2.0;
+        }
+    }
 }
 
 fn unique_id(notebook: &Notebook, prefix: &str) -> String {
@@ -2602,6 +3756,117 @@ fn draw_source_link_button(
         rect.x + (rect.width - width as f64) / 2.0,
         rect.y + (rect.height - height as f64) / 2.0,
         &palette.accent,
+    );
+    let _ = cr.restore();
+}
+
+fn draw_copy_button(
+    cr: &cairo::Context,
+    _context: &pango::Context,
+    face: &Face,
+    palette: &Palette,
+) {
+    let rect = code_copy_button_rect(face);
+    let _ = cr.save();
+    rounded_rect(cr, rect, 7.0);
+    set_color(cr, &with_alpha(&palette.accent, 0.16));
+    let _ = cr.fill_preserve();
+    set_color(cr, &with_alpha(&palette.accent, 0.55));
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    // 两个错位小方框表示“复制”。
+    let back = Rect::new(rect.x + 6.0, rect.y + 5.0, 8.0, 9.0);
+    let front = Rect::new(rect.x + 9.0, rect.y + 8.0, 8.0, 9.0);
+    set_color(cr, &palette.accent);
+    cr.set_line_width(1.3);
+    rounded_rect(cr, back, 1.5);
+    let _ = cr.stroke();
+    rounded_rect(cr, front, 1.5);
+    set_color(cr, &palette.card);
+    let _ = cr.fill_preserve();
+    set_color(cr, &palette.accent);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
+fn draw_macro_button(
+    cr: &cairo::Context,
+    context: &pango::Context,
+    face: &Face,
+    enabled: bool,
+    command: &str,
+    area: Rect,
+    palette: &Palette,
+) {
+    let button = macro_button_rect(face);
+    if button.width <= 2.0 || button.height <= 2.0 {
+        return;
+    }
+    let _ = cr.save();
+    cr.rectangle(area.x, area.y, area.width, area.height);
+    cr.clip();
+
+    rounded_rect(cr, button, 10.0);
+    set_color(
+        cr,
+        &if enabled {
+            with_alpha(&palette.accent, 0.13)
+        } else {
+            with_alpha(&palette.dim, 0.05)
+        },
+    );
+    let _ = cr.fill_preserve();
+    set_color(
+        cr,
+        &if enabled {
+            with_alpha(&palette.accent, 0.55)
+        } else {
+            with_alpha(&palette.code_border, 1.0)
+        },
+    );
+    cr.set_line_width(1.3);
+    let _ = cr.stroke();
+
+    let label = if !enabled {
+        "宏未启用 · 在检查器中打开开关"
+    } else if command.trim().is_empty() {
+        "宏已启用 · 尚未填写命令"
+    } else {
+        "▶ 运行宏"
+    };
+    let label_layout =
+        markdown::plain_layout(context, label, button.width - 32.0, 13.0, true, true);
+    let (label_width, label_height) = label_layout.pixel_size();
+    let command_line = command.lines().next().unwrap_or_default().trim();
+    let hint = if enabled && !command_line.is_empty() {
+        command_line
+    } else {
+        "执行前会显示完整命令并要求确认"
+    };
+    let hint_layout = markdown::one_line_layout(context, hint, button.width - 32.0, 9.5, false);
+    let hint_height = hint_layout.pixel_size().1 as f64;
+
+    let total_height = label_height as f64 + 10.0 + hint_height;
+    let top = button.y + (button.height - total_height).max(8.0) / 2.0;
+    show_layout(
+        cr,
+        &label_layout,
+        button.x + 16.0,
+        top,
+        if enabled {
+            &palette.accent
+        } else {
+            &palette.dim
+        },
+    );
+    let _ = label_width;
+    show_layout(
+        cr,
+        &hint_layout,
+        button.x + 16.0,
+        top + label_height as f64 + 10.0,
+        &palette.dim,
     );
     let _ = cr.restore();
 }
