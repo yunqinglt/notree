@@ -5,7 +5,9 @@ mod inspector;
 mod markdown;
 mod sidebar;
 mod source;
+mod source_dialog;
 mod toolbar;
+mod web;
 
 use std::path::PathBuf;
 

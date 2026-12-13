@@ -1,11 +1,13 @@
 //! 画布工具栏：在视口中心添加各种面、区域和连线，或删除选中项。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gtk::gio;
 use gtk::prelude::*;
 use gtk::{Orientation, gdk};
 use libadwaita as adw;
+use libadwaita::prelude::*;
 use notree_core::{FaceKind, ImageFit};
 
 use crate::canvas::NotreeCanvas;
@@ -18,6 +20,7 @@ pub fn build(
     workspace_root: &Path,
     window: &gtk::Window,
     toast_overlay: &adw::ToastOverlay,
+    on_add_source: &Rc<dyn Fn(PathBuf)>,
 ) -> gtk::Box {
     let bar = gtk::Box::new(Orientation::Horizontal, 2);
     bar.add_css_class("canvas-toolbar");
@@ -46,39 +49,15 @@ pub fn build(
         });
     }
 
-    let code = tool_button("text-x-script-symbolic", "引用工作区里的源码文件");
+    let code = tool_button("text-editor-symbolic", "引用工作区源码并选择行范围");
     {
-        let canvas = canvas.clone();
         let root = workspace_root.to_path_buf();
         let window = window.clone();
-        let toast_overlay = toast_overlay.clone();
+        let on_add_source = on_add_source.clone();
         code.connect_clicked(move |_| {
-            let canvas = canvas.clone();
-            let root_for_pick = root.clone();
-            let toast_overlay = toast_overlay.clone();
+            let on_add_source = on_add_source.clone();
             choose_file(&window, &root, "选择源码文件", None, move |path| {
-                let Some(relative) = repo_relative(&root_for_pick, &path) else {
-                    toast(&toast_overlay, "源码面只能引用工作区内的文件");
-                    return;
-                };
-                let title = file_stem(&path);
-                if canvas
-                    .add_face(
-                        title,
-                        FaceKind::Code {
-                            path: relative,
-                            start: None,
-                            end: None,
-                            revision: None,
-                            language: None,
-                        },
-                        480.0,
-                        340.0,
-                    )
-                    .is_none()
-                {
-                    toast(&toast_overlay, "还没有打开的笔记本");
-                }
+                on_add_source(path);
             });
         });
     }
@@ -118,7 +97,7 @@ pub fn build(
         });
     }
 
-    let pdf = tool_button("application-pdf-symbolic", "导入 PDF 并添加 PDF 页面");
+    let pdf = tool_button("view-paged-symbolic", "导入 PDF 并添加 PDF 页面");
     {
         let canvas = canvas.clone();
         let root = workspace_root.to_path_buf();
@@ -153,38 +132,33 @@ pub fn build(
         });
     }
 
-    let web = tool_button("web-browser-symbolic", "导入网页静态快照");
+    let web = tool_button(
+        "web-browser-symbolic",
+        "添加直连网页（浏览器 UA 抓取标题与正文）",
+    );
     {
         let canvas = canvas.clone();
-        let root = workspace_root.to_path_buf();
         let window = window.clone();
         let toast_overlay = toast_overlay.clone();
         web.connect_clicked(move |_| {
             let canvas = canvas.clone();
-            let root = root.clone();
-            let root_for_copy = root.clone();
             let toast_overlay = toast_overlay.clone();
-            choose_file(
-                &window,
-                &root,
-                "选择网页快照图片",
-                Some(("图片快照", IMAGE_SUFFIXES)),
-                move |path| match copy_asset(&root_for_copy, &path, "web") {
-                    Ok(relative) => {
-                        let title = format!("网页快照 · {}", file_name(&path));
-                        canvas.add_face(
-                            title,
-                            FaceKind::Web {
-                                url: "https://example.com".to_string(),
-                                snapshot: Some(relative),
-                            },
-                            540.0,
-                            400.0,
-                        );
-                    }
-                    Err(error) => toast(&toast_overlay, &format!("导入网页快照失败：{error}")),
-                },
-            );
+            prompt_url(&window, move |url| {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    toast(&toast_overlay, "网页地址必须以 http:// 或 https:// 开头");
+                    return;
+                }
+                let title = format!("网页 · {}", url_host(&url));
+                canvas.add_face(
+                    title,
+                    FaceKind::Web {
+                        url,
+                        snapshot: None,
+                    },
+                    540.0,
+                    400.0,
+                );
+            });
         });
     }
 
@@ -199,7 +173,10 @@ pub fn build(
         });
     }
 
-    let connector = tool_button("insert-link-symbolic", "从选中面开始连线：再点击另一个面");
+    let connector = tool_button(
+        "insert-link-symbolic",
+        "从选中面开始连线；先点源码行可锚定该行，再点另一个面",
+    );
     {
         let canvas = canvas.clone();
         connector.connect_clicked(move |_| {
@@ -242,6 +219,48 @@ fn tool_button(icon: &str, tooltip: &str) -> gtk::Button {
     button
 }
 
+fn prompt_url(parent: &gtk::Window, on_url: impl Fn(String) + 'static) {
+    let dialog = adw::AlertDialog::new(
+        Some("添加网页"),
+        Some("使用浏览器 UA 抓取标题与正文文本，不加载浏览器引擎。"),
+    );
+    let entry = gtk::Entry::new();
+    entry.set_text("https://example.com");
+    entry.set_margin_top(8);
+    entry.set_margin_bottom(8);
+    dialog.set_extra_child(Some(&entry));
+    dialog.add_response("cancel", "取消");
+    dialog.add_response("add", "添加");
+    dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("add"));
+    dialog.set_close_response("cancel");
+
+    let entry_for_dialog = entry.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response == "add" {
+            on_url(entry_for_dialog.text().trim().to_string());
+        }
+    });
+
+    dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
+fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_start_matches("www.");
+    if host.is_empty() {
+        "网页".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 fn choose_file<F>(
     parent: &gtk::Window,
     root: &Path,
@@ -274,18 +293,6 @@ fn choose_file<F>(
             callback(path);
         }
     });
-}
-
-fn repo_relative(root: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(root).ok()?;
-    let mut parts = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?.to_string()),
-            _ => return None,
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn copy_asset(root: &Path, source: &Path, category: &str) -> Result<String, String> {
@@ -380,16 +387,22 @@ pub fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
         ".canvas-toolbar { \
-             background: alpha(@headerbar_bg_color, 0.94); \
-             border: 1px solid alpha(@borders, 0.9); \
-             border-radius: 12px; \
-             padding: 4px; \
-             box-shadow: 0 2px 8px alpha(black, 0.22); \
+             background-color: alpha(@window_bg_color, 0.72); \
+             background-image: linear-gradient(to bottom, alpha(@window_fg_color, 0.11), alpha(@window_fg_color, 0.02) 38%, alpha(@window_fg_color, 0.055)); \
+             border: 1px solid alpha(@window_fg_color, 0.17); \
+             border-radius: 14px; \
+             padding: 5px; \
+             backdrop-filter: blur(24px) saturate(1.15); \
+             box-shadow: 0 8px 24px alpha(black, 0.26), inset 0 1px alpha(white, 0.14); \
          } \
          .canvas-toolbar button { \
              min-width: 30px; \
              min-height: 30px; \
              padding: 2px; \
+             border-radius: 8px; \
+         } \
+         .canvas-toolbar separator { \
+             background: alpha(@window_fg_color, 0.12); \
          } \
          .inspector-language dropdown { min-height: 30px; }",
     );

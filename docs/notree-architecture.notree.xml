@@ -70,7 +70,9 @@
 - `note`：Markdown 内容，可直接在画布上编辑。
 - `code`：`path` + 起止行，实时读取工作区文件，不复制源码。
 - `image`：引用 `docs/assets/images/` 中的图片。
-- 预留：`pdf`（页码锚点）、`web`（URL + 离线快照）、`command`（白名单命令按钮）。
+- `pdf`：引用 `docs/assets/pdf/` 中的 PDF 与页码，运行时经 `pdftoppm` 缓存为纹理。
+- `web`：URL；后台线程用浏览器 UA 抓取标题与正文文本，快照可选作离线回退，不依赖 WebKit。
+- 预留：`command`（白名单命令按钮）。
 
 面是内容的唯一边界：源码不粘贴为文本，图片不内联进 XML，一切大内容都以引用保存。
 
@@ -174,8 +176,8 @@ docs/
 - **ID**：`[A-Za-z][A-Za-z0-9_-]*`，文件内唯一；不随标题改变，由应用随机生成。
 - **几何**：场景单位 = 100% 缩放下的逻辑像素；x/y 可为负；宽高必须为正。
 - **路径**：一律相对仓库根，使用 `/`；拒绝绝对路径与 `..` 逃逸。
-- **面类型**：`note`、`code`、`image`；预留 `pdf`、`web`、`command`。
-- **源码引用**：`<code path start end>`，行号从 1 开始、闭区间；读取工作区，不复制源码。
+- **面类型**：`note`、`code`、`image`、`pdf`、`web`；预留 `command`。
+- **源码引用**：`<code path start end language line_numbers>`，行号从 1 开始、闭区间；读取工作区，不复制源码。`line_numbers="relative"` 只影响显示，锚点仍用绝对行号。
 - **文本**：UTF-8；Markdown 原样保存在 CDATA 中，写入器负责在需要时拆分 CDATA 区段。
 - **锚点**：`<from>` / `<to>` 引用面；可选 `line`（源码行）或 `page`（PDF 页）；缺省取面的最近边框点。
 - **附件**：`docs/assets/` 下按类型分目录，文件名以面 id 为前缀，避免冲突。
@@ -236,11 +238,14 @@ notree/
 - 场景坐标 = 100% 缩放下的逻辑像素；视口（平移、缩放）是应用状态，不写进笔记本。
 - 层级：网格 → 区域 → 连线 → 面 → 选择手柄；面在 XML 中的顺序即层序。
 - 仅绘制可见面；缓存 Pango 布局与图片/PDF 纹理。M1 目标：500 个面仍流畅。
+- 图片、PDF 页与网页快照以 GdkTexture 节点交给 GSK 的 GL/Vulkan 缩放合成；CPU 只在首次加载时解码，画面平移缩放不再逐帧重采样位图。
 - 文字与线宽随缩放矢量绘制，放大 400% 不模糊。
 - 命中测试：指针坐标逆变换到场景坐标，按面矩形与连线路径判定。
 
 ## 交互
 - 平移：滚轮、触摸板、空格/中键拖拽，或在面正文上拖动；缩放：Ctrl+滚轮与 Ctrl+=/-。
+- 源码行锚点：带 line 锚点的连线会在源码面高亮该行；Ctrl+左键跳到引用材料，引用材料标题栏右侧的 ↗ 按钮跳回源码行。
+- 创建引用：代码树双击文件或在工具栏选择源码，弹出带行选择和相对行号开关的对话框；连线模式下点击源码行可自动生成行锚点。
 - 面的标题栏是移动抓取区；正文拖动只平移，避免浏览时意外改动布局。
 - 双击面打开右侧检查器，实时编辑标题与 Markdown 正文；右下角手柄缩放面。
 - 移动、缩放、文本编辑进入内存快照撤销栈（Ctrl+Z / Ctrl+Shift+Z）。
@@ -290,7 +295,7 @@ notree/
 
 - **图片面**：引用 `docs/assets/images/notree-layers.png`，验证纹理加载与 contain 适配。
 - **PDF 面**：引用 `docs/assets/pdf/notree-spec.pdf` 第 1 页，运行时由 `pdftoppm` 光栅化并缓存。
-- **静态网页面**：保存 URL 与预渲染快照，不依赖 WebKit 运行时。
+- **网页面**：用浏览器 UA 直接抓取 URL，并提取标题与正文文本；不引入浏览器引擎，快照作为离线回退。
 
 本轮交互能力也在自举画布上验证：
 
@@ -299,6 +304,8 @@ notree/
 - 源码面：显式语言选择（此处为 Rust）、固定行号栏与语法高亮。
 - 交互反馈：快捷键操作会弹出 Toast；窗口左上角提供撤销 / 重做按钮。
 - 缩放：小缩放只画标题，大缩放逐元素渲染，不再残缺。
+- 行引用：源码面的锚点行会高亮，Ctrl+左键跳到引用材料；其他面标题栏的跳转按钮可回到对应源码行。
+- 相对行号：左下角的“源码摘录”面从引用区间首行显示 1..N，锚点仍使用绝对行号。
 ]]></note>
     </face>
     <face id="f_asset_image" type="image" title="分层图（图片面）" x="700" y="3100" width="640" height="480">
@@ -307,8 +314,11 @@ notree/
     <face id="f_asset_pdf" type="pdf" title="格式规范（PDF 面）" x="1400" y="3100" width="520" height="760">
       <pdf path="docs/assets/pdf/notree-spec.pdf" page="1"/>
     </face>
-    <face id="f_asset_web" type="web" title="项目主页（静态网页面）" x="1980" y="3100" width="620" height="440">
-      <web url="https://github.com/yunqinglt/notree" snapshot="docs/assets/web/notree-github-preview.png"/>
+    <face id="f_asset_web" type="web" title="直连网页（Example Domain）" x="1980" y="3100" width="620" height="440">
+      <web url="https://example.com"/>
+    </face>
+    <face id="f_src_excerpt" type="code" title="源码摘录（相对行号）" x="80" y="3560" width="560" height="360">
+      <code path="crates/notree-app/src/canvas.rs" start="180" end="195" language="Rust" line_numbers="relative"/>
     </face>
   </faces>
   <frames>
@@ -361,14 +371,19 @@ notree/
       <label>包含</label>
     </connector>
     <connector id="c_src_model_xml" type="arrow">
-      <from face="f_src_model"/>
+      <from face="f_src_model" line="10"/>
       <to face="f_src_xml"/>
       <label>序列化</label>
     </connector>
     <connector id="c_src_xml_canvas" type="arrow">
-      <from face="f_src_xml"/>
+      <from face="f_src_xml" line="10"/>
       <to face="f_src_canvas"/>
       <label>应用读取</label>
+    </connector>
+    <connector id="c_canvas_impl" type="arrow">
+      <from face="f_canvas"/>
+      <to face="f_src_canvas" line="10"/>
+      <label>实现</label>
     </connector>
     <connector id="c_assets_image" type="arrow">
       <from face="f_asset_note"/>
@@ -383,7 +398,7 @@ notree/
     <connector id="c_assets_web" type="arrow">
       <from face="f_asset_note"/>
       <to face="f_asset_web"/>
-      <label>静态快照</label>
+      <label>直连抓取</label>
     </connector>
   </connectors>
 </notebook>

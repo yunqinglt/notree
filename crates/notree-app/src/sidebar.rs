@@ -1,9 +1,10 @@
 //! 侧栏：代码文件树 + 笔记本大纲两个子视图。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{Orientation, pango};
@@ -20,6 +21,7 @@ const IGNORED_DIRS: &[&str] = &[
 
 type OpenNotebook = Rc<dyn Fn(PathBuf)>;
 type OpenFace = Rc<dyn Fn(PathBuf, String)>;
+type AddSource = Rc<dyn Fn(PathBuf)>;
 
 pub struct Sidebar {
     state: Rc<State>,
@@ -32,11 +34,17 @@ struct State {
     notebook_box: gtk::Box,
     on_open_notebook: OpenNotebook,
     on_open_face: OpenFace,
+    on_add_source: AddSource,
     current_notebook: RefCell<Option<PathBuf>>,
 }
 
 impl Sidebar {
-    pub fn new(root: &Path, on_open_notebook: OpenNotebook, on_open_face: OpenFace) -> Self {
+    pub fn new(
+        root: &Path,
+        on_open_notebook: OpenNotebook,
+        on_open_face: OpenFace,
+        on_add_source: AddSource,
+    ) -> Self {
         let widget = gtk::Box::new(Orientation::Vertical, 0);
         widget.set_margin_top(8);
         widget.set_margin_bottom(8);
@@ -117,6 +125,7 @@ impl Sidebar {
             notebook_box: notebook_box.clone(),
             on_open_notebook,
             on_open_face,
+            on_add_source,
             current_notebook: RefCell::new(None),
         });
 
@@ -158,7 +167,13 @@ impl Sidebar {
 impl State {
     fn rebuild_files(self: &Rc<Self>) {
         clear_container(&self.file_box);
-        populate_code(&self.file_box, &self.root, &self.root, 0);
+        populate_code(
+            &self.file_box,
+            &self.root,
+            &self.root,
+            0,
+            &self.on_add_source,
+        );
         if self.file_box.first_child().is_none() {
             self.file_box.append(&empty_label("（没有代码文件）"));
         }
@@ -245,7 +260,6 @@ impl State {
             let face_id = face.id.clone();
             let notebook_path = path.to_path_buf();
             button.connect_clicked(move |_| {
-                *state.current_notebook.borrow_mut() = Some(notebook_path.clone());
                 (state.on_open_face)(notebook_path.clone(), face_id.clone());
             });
 
@@ -273,7 +287,6 @@ impl State {
         let state = self.clone();
         let notebook_path = path.to_path_buf();
         open.connect_clicked(move |_| {
-            *state.current_notebook.borrow_mut() = Some(notebook_path.clone());
             (state.on_open_notebook)(notebook_path.clone());
         });
 
@@ -322,9 +335,9 @@ fn empty_label(text: &str) -> gtk::Label {
 fn face_icon(kind: &FaceKind) -> &'static str {
     match kind {
         FaceKind::Note { .. } => "text-x-generic-symbolic",
-        FaceKind::Code { .. } => "text-x-script-symbolic",
+        FaceKind::Code { .. } => "text-editor-symbolic",
         FaceKind::Image { .. } => "image-x-generic-symbolic",
-        FaceKind::Pdf { .. } => "application-pdf-symbolic",
+        FaceKind::Pdf { .. } => "view-paged-symbolic",
         FaceKind::Web { .. } => "web-browser-symbolic",
     }
 }
@@ -339,7 +352,13 @@ fn face_kind_label(kind: &FaceKind) -> &'static str {
     }
 }
 
-fn populate_code(container: &gtk::Box, root: &Path, directory: &Path, depth: usize) {
+fn populate_code(
+    container: &gtk::Box,
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    on_add_source: &AddSource,
+) {
     let mut entries: Vec<_> = match fs::read_dir(directory) {
         Ok(entries) => entries.flatten().collect(),
         Err(_) => return,
@@ -375,17 +394,24 @@ fn populate_code(container: &gtk::Box, root: &Path, directory: &Path, depth: usi
             if !code_tree_has_entries(root, &path) {
                 continue;
             }
-            append_code_directory(container, root, &path, &name, depth);
+            append_code_directory(container, root, &path, &name, depth, on_add_source);
         } else if file_type.is_file()
             && !workspace::is_notebook_file(&path)
             && !name.ends_with(".notree.xml")
         {
-            append_code_file(container, &path, &name, depth);
+            append_code_file(container, &path, &name, depth, on_add_source);
         }
     }
 }
 
-fn append_code_directory(container: &gtk::Box, root: &Path, path: &Path, name: &str, depth: usize) {
+fn append_code_directory(
+    container: &gtk::Box,
+    root: &Path,
+    path: &Path,
+    name: &str,
+    depth: usize,
+    on_add_source: &AddSource,
+) {
     let label_row = gtk::Box::new(Orientation::Horizontal, 8);
     label_row.append(&gtk::Image::from_icon_name("folder-symbolic"));
     let label = gtk::Label::new(Some(name));
@@ -408,12 +434,13 @@ fn append_code_directory(container: &gtk::Box, root: &Path, path: &Path, name: &
         let root = root.to_path_buf();
         let path = path.to_path_buf();
         let loaded = loaded.clone();
+        let on_add_source = on_add_source.clone();
         expander.connect_expanded_notify(move |expander| {
             if !expander.is_expanded() || loaded.get() {
                 return;
             }
             loaded.set(true);
-            populate_code(&children, &root, &path, depth + 1);
+            populate_code(&children, &root, &path, depth + 1, &on_add_source);
         });
     }
 
@@ -425,12 +452,17 @@ fn append_code_directory(container: &gtk::Box, root: &Path, path: &Path, name: &
     }
 }
 
-fn append_code_file(container: &gtk::Box, path: &Path, name: &str, depth: usize) {
+fn append_code_file(
+    container: &gtk::Box,
+    path: &Path,
+    name: &str,
+    depth: usize,
+    on_add_source: &AddSource,
+) {
     let row = gtk::Box::new(Orientation::Horizontal, 8);
     row.set_margin_start((depth * 14) as i32 + 22);
     row.set_margin_top(2);
     row.set_margin_bottom(2);
-    row.set_tooltip_text(Some(&path.display().to_string()));
     row.append(&gtk::Image::from_icon_name("text-x-generic-symbolic"));
 
     let label = gtk::Label::new(Some(name));
@@ -440,7 +472,30 @@ fn append_code_file(container: &gtk::Box, path: &Path, name: &str, depth: usize)
     label.add_css_class("dim-label");
     row.append(&label);
 
-    container.append(&row);
+    let button = gtk::Button::new();
+    button.set_has_frame(false);
+    button.add_css_class("flat");
+    button.set_child(Some(&row));
+    button.set_hexpand(true);
+    button.set_tooltip_text(Some(&format!("{}\n双击添加源码引用面", path.display())));
+
+    let last_click = Rc::new(Cell::new(None::<Instant>));
+    let path = path.to_path_buf();
+    let on_add_source = on_add_source.clone();
+    button.connect_clicked(move |_| {
+        let now = Instant::now();
+        let double_click = last_click
+            .get()
+            .is_some_and(|last| now.duration_since(last) <= Duration::from_millis(450));
+        if double_click {
+            last_click.set(None);
+            on_add_source(path.clone());
+        } else {
+            last_click.set(Some(now));
+        }
+    });
+
+    container.append(&button);
 }
 
 fn code_tree_has_entries(root: &Path, directory: &Path) -> bool {

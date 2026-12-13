@@ -1,25 +1,29 @@
 //! 应用窗口与全局交互。
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtk::prelude::*;
 use gtk::{Orientation, gdk, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use notree_core::{Workspace, git, store};
+use notree_core::model::{FORMAT_VERSION, Notebook};
+use notree_core::{FaceKind, Workspace, git, store, workspace};
 
 use crate::canvas::NotreeCanvas;
 use crate::git_ui;
 use crate::inspector::Inspector;
 use crate::sidebar::Sidebar;
+use crate::source_dialog;
 use crate::toolbar;
 
 const APP_ID: &str = "io.github.yunqinglt.Notree";
 
 type SaveFn = Rc<dyn Fn() -> bool>;
 type RefreshFn = Rc<dyn Fn()>;
+type OpenObserver = Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>>;
 
 pub fn run(workspace_path: PathBuf) -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
@@ -71,11 +75,33 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     redo_button.add_css_class("flat");
     header.pack_start(&redo_button);
 
+    let notebook_menu = gtk::MenuButton::new();
+    notebook_menu.set_icon_name("open-menu-symbolic");
+    notebook_menu.set_tooltip_text(Some("打开或新建笔记本"));
+    notebook_menu.add_css_class("flat");
+    let notebook_popover = gtk::Popover::new();
+    let notebook_menu_box = gtk::Box::new(Orientation::Vertical, 2);
+    notebook_menu_box.set_margin_top(6);
+    notebook_menu_box.set_margin_bottom(6);
+    notebook_menu_box.set_margin_start(6);
+    notebook_menu_box.set_margin_end(6);
+    let open_notebook_item = gtk::Button::with_label("打开笔记本…");
+    open_notebook_item.set_halign(gtk::Align::Fill);
+    open_notebook_item.add_css_class("flat");
+    let new_notebook_item = gtk::Button::with_label("新建笔记本…");
+    new_notebook_item.set_halign(gtk::Align::Fill);
+    new_notebook_item.add_css_class("flat");
+    notebook_menu_box.append(&open_notebook_item);
+    notebook_menu_box.append(&new_notebook_item);
+    notebook_popover.set_child(Some(&notebook_menu_box));
+    notebook_menu.set_popover(Some(&notebook_popover));
+    header.pack_start(&notebook_menu);
+
     let git_button = gtk::Button::new();
     git_button.add_css_class("flat");
     git_button.set_tooltip_text(Some("Git 管理器"));
     let git_box = gtk::Box::new(Orientation::Horizontal, 6);
-    git_box.append(&gtk::Image::from_icon_name("vcs-branch-symbolic"));
+    git_box.append(&gtk::Image::from_icon_name("view-list-symbolic"));
     let git_branch_label = gtk::Label::new(Some("Git"));
     git_branch_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     git_branch_label.set_max_width_chars(24);
@@ -148,12 +174,54 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     toast_overlay.set_child(Some(&toolbar_view));
     window.set_content(Some(&toast_overlay));
 
+    let add_source_face: Rc<dyn Fn(PathBuf)> = {
+        let canvas = canvas.clone();
+        let root = workspace.root().to_path_buf();
+        let toast_overlay = toast_overlay.clone();
+        let window = window.clone();
+
+        Rc::new(move |path: PathBuf| {
+            let canvas = canvas.clone();
+            let root = root.clone();
+            let root_for_dialog = root.clone();
+            let toast_overlay = toast_overlay.clone();
+            source_dialog::present(
+                window.upcast_ref::<gtk::Window>(),
+                &root_for_dialog,
+                &path,
+                Rc::new(move |path, from, to, line_numbers| {
+                    let Some(relative) = repo_relative(&root, &path) else {
+                        toast(&toast_overlay, "源码引用只能指向工作区内的文件");
+                        return;
+                    };
+                    let title = format!("{} · L{from}–{to}", file_stem(&path));
+                    let rows = to.saturating_sub(from) + 1;
+                    let height = (76.0 + rows as f64 * 22.0 + 18.0).clamp(180.0, 1200.0);
+                    canvas.add_face(
+                        title,
+                        FaceKind::Code {
+                            path: relative,
+                            start: Some(from),
+                            end: Some(to),
+                            revision: None,
+                            language: None,
+                            line_numbers,
+                        },
+                        560.0,
+                        height,
+                    );
+                }),
+            );
+        })
+    };
+
     {
         let bar = toolbar::build(
             &canvas,
             workspace.root(),
             window.upcast_ref::<gtk::Window>(),
             &toast_overlay,
+            &add_source_face,
         );
         canvas_overlay.add_overlay(&bar);
     }
@@ -199,6 +267,7 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     let base_title: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let sidebar_refresh: Rc<RefCell<Option<RefreshFn>>> = Rc::new(RefCell::new(None));
     let git_window_slot: Rc<RefCell<Option<gtk::Window>>> = Rc::new(RefCell::new(None));
+    let opened_observer: OpenObserver = Rc::new(RefCell::new(None));
 
     let refresh_git: Rc<dyn Fn()> = {
         let root = workspace.root().to_path_buf();
@@ -284,33 +353,48 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         let toast_overlay = toast_overlay.clone();
         let current_path = current_path.clone();
         let base_title = base_title.clone();
+        let opened_observer = opened_observer.clone();
         let workspace_root = workspace.root().to_path_buf();
         let workspace_name = workspace.display_name();
-        let save_before_open = save_current.clone();
+
+        Rc::new(move |path: PathBuf| match store::load(&path) {
+            Ok(notebook) => {
+                let relative = path
+                    .strip_prefix(&workspace_root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                *base_title.borrow_mut() = Some(notebook.title.clone());
+                window_title.set_title(&notebook.title);
+                window_title.set_subtitle(&format!("{workspace_name} · {relative}"));
+                canvas.set_notebook(Some(notebook), Some(workspace_root.clone()));
+                *current_path.borrow_mut() = Some(path.clone());
+                if let Some(observer) = opened_observer.borrow().clone() {
+                    observer(path);
+                }
+            }
+            Err(error) => {
+                eprintln!("打开 {} 失败：{error}", path.display());
+                toast(&toast_overlay, format!("打开失败：{error}"));
+            }
+        })
+    };
+
+    let request_open_notebook: Rc<dyn Fn(PathBuf)> = {
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let save_current = save_current.clone();
+        let open_notebook = open_notebook.clone();
 
         Rc::new(move |path: PathBuf| {
-            if canvas.is_dirty() {
-                let _ = save_before_open();
-            }
-
-            match store::load(&path) {
-                Ok(notebook) => {
-                    let relative = path
-                        .strip_prefix(&workspace_root)
-                        .unwrap_or(&path)
-                        .display()
-                        .to_string();
-                    *base_title.borrow_mut() = Some(notebook.title.clone());
-                    window_title.set_title(&notebook.title);
-                    window_title.set_subtitle(&format!("{workspace_name} · {relative}"));
-                    canvas.set_notebook(Some(notebook), Some(workspace_root.clone()));
-                    *current_path.borrow_mut() = Some(path);
-                }
-                Err(error) => {
-                    eprintln!("打开 {} 失败：{error}", path.display());
-                    toast(&toast_overlay, format!("打开失败：{error}"));
-                }
-            }
+            let open_notebook = open_notebook.clone();
+            let path_for_open = path.clone();
+            with_unsaved_guard(
+                window.upcast_ref::<gtk::Window>(),
+                &canvas,
+                save_current.clone(),
+                Rc::new(move || open_notebook(path_for_open.clone())),
+            );
         })
     };
 
@@ -318,27 +402,114 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         let open_notebook = open_notebook.clone();
         let canvas = canvas.clone();
         let current_path = current_path.clone();
+        let window = window.clone();
+        let save_current = save_current.clone();
 
         Rc::new(move |path: PathBuf, face_id: String| {
-            if current_path.borrow().as_deref() != Some(path.as_path()) {
-                open_notebook(path.clone());
-            }
             if current_path.borrow().as_deref() == Some(path.as_path()) {
                 canvas.focus_face(&face_id);
+                return;
             }
+
+            let open_notebook = open_notebook.clone();
+            let canvas_for_open = canvas.clone();
+            let current_path = current_path.clone();
+            let path_for_open = path.clone();
+            let face_to_focus = face_id.clone();
+            with_unsaved_guard(
+                window.upcast_ref::<gtk::Window>(),
+                &canvas,
+                save_current.clone(),
+                Rc::new(move || {
+                    open_notebook(path_for_open.clone());
+                    if current_path.borrow().as_deref() == Some(path_for_open.as_path()) {
+                        canvas_for_open.focus_face(&face_to_focus);
+                    }
+                }),
+            );
         })
     };
 
     let sidebar = Rc::new(Sidebar::new(
         workspace.root(),
-        open_notebook.clone(),
+        request_open_notebook.clone(),
         open_face.clone(),
+        add_source_face.clone(),
     ));
     split.set_sidebar(Some(sidebar.widget()));
     *sidebar_refresh.borrow_mut() = Some(Rc::new({
         let sidebar = sidebar.clone();
         move || sidebar.refresh_notebooks()
     }));
+    {
+        let sidebar = sidebar.clone();
+        *opened_observer.borrow_mut() = Some(Rc::new(move |path| {
+            sidebar.set_current_notebook(Some(path));
+        }));
+    }
+
+    {
+        let window = window.clone();
+        let root = workspace.root().to_path_buf();
+        let toast_overlay = toast_overlay.clone();
+        let request_open_notebook = request_open_notebook.clone();
+        let popover = notebook_popover.clone();
+
+        open_notebook_item.connect_clicked(move |_| {
+            popover.popdown();
+            let request_open_notebook = request_open_notebook.clone();
+            let toast_overlay = toast_overlay.clone();
+            choose_notebook(window.upcast_ref::<gtk::Window>(), &root, move |path| {
+                if !workspace::is_notebook_file(&path) {
+                    toast(&toast_overlay, "请选择 .notree.xml 笔记本文件");
+                    return;
+                }
+                request_open_notebook(path);
+            });
+        });
+    }
+
+    {
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let save_current = save_current.clone();
+        let toast_overlay = toast_overlay.clone();
+        let workspace = workspace.clone();
+        let open_notebook = open_notebook.clone();
+        let refresh_git = refresh_git.clone();
+        let popover = notebook_popover.clone();
+
+        new_notebook_item.connect_clicked(move |_| {
+            popover.popdown();
+            let window_for_dialog = window.clone();
+            let workspace = workspace.clone();
+            let open_notebook = open_notebook.clone();
+            let toast_overlay = toast_overlay.clone();
+            let refresh_git = refresh_git.clone();
+            let on_create: Rc<dyn Fn(String)> =
+                Rc::new(
+                    move |title: String| match create_notebook_file(&workspace, &title) {
+                        Ok(path) => {
+                            open_notebook(path);
+                            refresh_git();
+                            toast(&toast_overlay, "已新建笔记本");
+                        }
+                        Err(error) => toast(&toast_overlay, format!("新建失败：{error}")),
+                    },
+                );
+            with_unsaved_guard(
+                window.upcast_ref::<gtk::Window>(),
+                &canvas,
+                save_current.clone(),
+                Rc::new(move || {
+                    present_new_notebook(
+                        window_for_dialog.upcast_ref::<gtk::Window>(),
+                        on_create.clone(),
+                    );
+                }),
+            );
+        });
+    }
 
     {
         let canvas = canvas.clone();
@@ -625,6 +796,179 @@ fn toast(overlay: &adw::ToastOverlay, message: impl AsRef<str>) {
     let toast = adw::Toast::new(message.as_ref());
     toast.set_timeout(4);
     overlay.add_toast(toast);
+}
+
+fn with_unsaved_guard(
+    parent: &gtk::Window,
+    canvas: &NotreeCanvas,
+    save_current: SaveFn,
+    on_proceed: Rc<dyn Fn()>,
+) {
+    if !canvas.is_dirty() {
+        on_proceed();
+        return;
+    }
+
+    let dialog = adw::AlertDialog::new(
+        Some("有未保存的更改"),
+        Some("打开或新建其他笔记本前，要保存当前笔记本的更改吗？"),
+    );
+    dialog.add_response("cancel", "取消");
+    dialog.add_response("discard", "放弃更改");
+    dialog.add_response("save", "保存并继续");
+    dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+    dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("save"));
+    dialog.set_close_response("cancel");
+
+    let save_for_dialog = save_current.clone();
+    let proceed_for_save = on_proceed.clone();
+    let proceed_for_discard = on_proceed;
+    dialog.connect_response(None, move |_, response| match response {
+        "save" => {
+            if save_for_dialog() {
+                proceed_for_save();
+            }
+        }
+        "discard" => proceed_for_discard(),
+        _ => {}
+    });
+    dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
+}
+
+fn choose_notebook(parent: &gtk::Window, root: &Path, callback: impl Fn(PathBuf) + 'static) {
+    let dialog = gtk::FileDialog::builder()
+        .title("打开笔记本")
+        .modal(true)
+        .build();
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("Notree 笔记本"));
+    filter.add_suffix("xml");
+    let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    dialog.set_filters(Some(&filters));
+    dialog.set_default_filter(Some(&filter));
+    dialog.set_initial_folder(Some(&gtk::gio::File::for_path(root)));
+
+    let parent = parent.clone();
+    dialog.open(
+        Some(&parent),
+        None::<&gtk::gio::Cancellable>,
+        move |result| {
+            if let Ok(file) = result
+                && let Some(path) = file.path()
+            {
+                callback(path);
+            }
+        },
+    );
+}
+
+fn present_new_notebook(parent: &gtk::Window, on_create: Rc<dyn Fn(String)>) {
+    let dialog = adw::AlertDialog::new(
+        Some("新建笔记本"),
+        Some("空白笔记本将保存在当前仓库的 docs/ 目录中。"),
+    );
+    let entry = gtk::Entry::new();
+    entry.set_text("新笔记本");
+    entry.set_margin_top(8);
+    entry.set_margin_bottom(8);
+    dialog.set_extra_child(Some(&entry));
+    dialog.add_response("cancel", "取消");
+    dialog.add_response("create", "创建");
+    dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("create"));
+    dialog.set_close_response("cancel");
+
+    let on_create = on_create.clone();
+    let entry_for_dialog = entry.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response == "create" {
+            let title = entry_for_dialog.text().trim().to_string();
+            on_create(if title.is_empty() {
+                "新笔记本".to_string()
+            } else {
+                title
+            });
+        }
+    });
+
+    dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
+fn create_notebook_file(workspace: &Workspace, title: &str) -> Result<PathBuf, String> {
+    let docs = workspace
+        .ensure_docs_dir()
+        .map_err(|error| format!("无法创建 docs/：{error}"))?;
+    let title = title.trim();
+    let title = if title.is_empty() {
+        "新笔记本"
+    } else {
+        title
+    };
+    let stem = sanitize_file_stem(title);
+    let mut candidate = docs.join(format!("{stem}.notree.xml"));
+    let mut index = 2u32;
+    while candidate.exists() {
+        candidate = docs.join(format!("{stem}-{index}.notree.xml"));
+        index += 1;
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let notebook = Notebook {
+        version: FORMAT_VERSION,
+        id: format!("nb_{}_{}", now.as_secs(), now.subsec_millis()),
+        title: title.to_string(),
+        faces: Vec::new(),
+        frames: Vec::new(),
+        connectors: Vec::new(),
+    };
+    store::save_atomic(&candidate, &notebook).map_err(|error| error.to_string())?;
+    Ok(candidate)
+}
+
+fn sanitize_file_stem(title: &str) -> String {
+    let mut stem: String = title
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    stem = stem.trim_matches('-').to_string();
+    let stem: String = stem.chars().take(48).collect();
+    if stem.is_empty() {
+        "notebook".to_string()
+    } else {
+        stem
+    }
+}
+
+fn repo_relative(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    use std::path::Component;
+    let relative = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn file_stem(path: &std::path::Path) -> String {
+    path.file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "源码".to_string())
 }
 
 fn paste_from_clipboard(canvas: &NotreeCanvas, toast_overlay: &adw::ToastOverlay) {

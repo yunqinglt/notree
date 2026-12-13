@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-use gdk::prelude::TextureExtManual;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{cairo, gdk, glib, graphene, pango};
 use libadwaita as adw;
 use notree_core::{
-    Connector, ConnectorKind, Endpoint, Face, FaceKind, ImageFit, Notebook, Point, Rect, paths, xml,
+    Anchor, Connector, ConnectorKind, Endpoint, Face, FaceKind, ImageFit, LineNumberMode, Notebook,
+    Point, Rect, paths, xml,
 };
 
-use crate::{markdown, source};
+use crate::{markdown, source, web};
 
 type SelectionHandler = Rc<dyn Fn(Option<Face>)>;
 type DirtyHandler = Rc<dyn Fn(bool)>;
@@ -40,6 +40,89 @@ pub(crate) struct CodeSlice {
     text: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct PendingConnector {
+    from: String,
+    anchor: Option<u32>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LineRefInfo {
+    target_face: String,
+    tooltip: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct SourceLinkInfo {
+    source_face: String,
+    path: String,
+    line: u32,
+}
+
+#[derive(Clone)]
+pub(crate) enum WebFetchState {
+    Loading,
+    Ready(Rc<web::WebPage>),
+    Failed(String),
+}
+
+enum FaceMedia {
+    None,
+    Image {
+        texture: std::result::Result<gdk::Texture, String>,
+        fit: ImageFit,
+    },
+    Pdf {
+        texture: std::result::Result<gdk::Texture, String>,
+    },
+    Web {
+        url: String,
+        snapshot: Option<std::result::Result<gdk::Texture, String>>,
+        fetch: WebFetchState,
+    },
+}
+
+fn scene_rect_to_screen(rect: Rect, pan_x: f64, pan_y: f64, zoom: f64) -> graphene::Rect {
+    graphene::Rect::new(
+        (rect.x * zoom + pan_x) as f32,
+        (rect.y * zoom + pan_y) as f32,
+        (rect.width * zoom) as f32,
+        (rect.height * zoom) as f32,
+    )
+}
+
+/// 以 GSK 纹理节点绘制图片：缩放由 GPU 完成，不再逐帧在 CPU 上重采样。
+fn append_texture_with_fit(
+    snapshot: &gtk::Snapshot,
+    texture: &gdk::Texture,
+    fit: ImageFit,
+    area: Rect,
+    pan_x: f64,
+    pan_y: f64,
+    zoom: f64,
+) {
+    let image_width = texture.width().max(1) as f64;
+    let image_height = texture.height().max(1) as f64;
+    let scale = match fit {
+        ImageFit::Cover => (area.width / image_width).max(area.height / image_height),
+        ImageFit::Contain => (area.width / image_width).min(area.height / image_height),
+        ImageFit::Actual => 1.0,
+    };
+    let width = image_width * scale;
+    let height = image_height * scale;
+    let x = area.x + (area.width - width) / 2.0;
+    let y = area.y + (area.height - height) / 2.0;
+
+    let clip = scene_rect_to_screen(area, pan_x, pan_y, zoom);
+    if clip.width() <= 0.0 || clip.height() <= 0.0 {
+        return;
+    }
+    let bounds = scene_rect_to_screen(Rect::new(x, y, width, height), pan_x, pan_y, zoom);
+    snapshot.push_clip(&clip);
+    snapshot.append_texture(texture, &bounds);
+    snapshot.pop();
+}
+
 mod imp {
     use super::*;
 
@@ -55,14 +138,17 @@ mod imp {
         pub(crate) pointer: Cell<(f64, f64)>,
         pub(crate) needs_fit: Cell<bool>,
         pub(crate) dirty: Cell<bool>,
-        pub(crate) images: RefCell<HashMap<String, Rc<cairo::ImageSurface>>>,
+        pub(crate) textures: RefCell<HashMap<String, gdk::Texture>>,
+        pub(crate) web_pages: RefCell<HashMap<String, WebFetchState>>,
         pub(crate) code_cache: RefCell<HashMap<String, CodeSlice>>,
         pub(crate) highlight_cache: RefCell<HashMap<String, Rc<Vec<source::StyledLine>>>>,
         pub(crate) selection_changed: RefCell<Option<SelectionHandler>>,
         pub(crate) dirty_changed: RefCell<Option<DirtyHandler>>,
         pub(crate) face_activated: RefCell<Option<ActivateHandler>>,
         pub(crate) status_message: RefCell<Option<StatusHandler>>,
-        pub(crate) pending_connector: RefCell<Option<String>>,
+        pub(crate) pending_connector: RefCell<Option<PendingConnector>>,
+        pub(crate) active_line: RefCell<Option<(String, u32)>>,
+        pub(crate) focused_line: RefCell<Option<(String, u32)>>,
         pub(crate) space_pressed: Cell<bool>,
         pub(crate) undo_stack: RefCell<Vec<Notebook>>,
         pub(crate) redo_stack: RefCell<Vec<Notebook>>,
@@ -82,10 +168,30 @@ mod imp {
             obj.set_hexpand(true);
             obj.set_vexpand(true);
             obj.set_focusable(true);
+            obj.set_has_tooltip(true);
         }
     }
 
     impl WidgetImpl for NotreeCanvas {
+        fn query_tooltip(
+            &self,
+            x: i32,
+            y: i32,
+            _keyboard_tooltip: bool,
+            tooltip: &gtk::Tooltip,
+        ) -> bool {
+            let point = self.obj().to_scene(x as f64, y as f64);
+            if let Some(link) = self.source_link_button_at(point) {
+                tooltip.set_text(Some(&format!("链接到文件{}: {}行", link.path, link.line)));
+                return true;
+            }
+            if let Some(info) = self.line_ref_at(point) {
+                tooltip.set_text(Some(&info.tooltip));
+                return true;
+            }
+            false
+        }
+
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             self.snapshot_scene(snapshot);
         }
@@ -114,6 +220,127 @@ mod imp {
             {
                 handler(true);
             }
+        }
+
+        pub(crate) fn source_row_height(&self) -> f64 {
+            let context = self.obj().create_pango_context();
+            let font = markdown::code_font_description();
+            let metrics = context.metrics(Some(&font), None);
+            ((metrics.ascent() + metrics.descent()) as f64 / pango::SCALE as f64 + 3.0).max(10.0)
+        }
+
+        pub(crate) fn source_line_at(
+            &self,
+            notebook: &Notebook,
+            point: Point,
+        ) -> Option<(String, u32)> {
+            if self.zoom.get() < 0.35 {
+                return None;
+            }
+            let face = notebook
+                .faces
+                .iter()
+                .rev()
+                .find(|face| face.rect.contains(point))?;
+            let FaceKind::Code {
+                path, start, end, ..
+            } = &face.kind
+            else {
+                return None;
+            };
+            let body = Rect::new(
+                face.rect.x + 16.0,
+                face.rect.y + 60.0,
+                face.rect.width - 32.0,
+                face.rect.height - 76.0,
+            );
+            if !body.contains(point) {
+                return None;
+            }
+            let row_height = self.source_row_height();
+            let offset = point.y - body.y - 4.0;
+            if offset < 0.0 {
+                return None;
+            }
+            let row = (offset / row_height).floor() as usize;
+            let slice = self.code_slice(path, *start, *end).ok()?;
+            let line_count = slice.text.lines().count();
+            if row >= line_count {
+                return None;
+            }
+            Some((face.id.clone(), slice.first_line + row as u32))
+        }
+
+        pub(crate) fn line_ref_at(&self, point: Point) -> Option<LineRefInfo> {
+            let notebook = self.notebook.borrow();
+            let notebook = notebook.as_ref()?;
+            let (face_id, line) = self.source_line_at(notebook, point)?;
+            line_refs_for_face(notebook, &face_id).remove(&line)
+        }
+
+        pub(crate) fn ensure_web_fetch(&self, url: &str) -> WebFetchState {
+            if let Some(state) = self.web_pages.borrow().get(url).cloned() {
+                return state;
+            }
+            self.web_pages
+                .borrow_mut()
+                .insert(url.to_string(), WebFetchState::Loading);
+
+            let url_for_thread = url.to_string();
+            let url_for_cache = url.to_string();
+            let weak = self.obj().downgrade();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(web::fetch(&url_for_thread));
+            });
+
+            glib::timeout_add_local(std::time::Duration::from_millis(80), move || match receiver
+                .try_recv()
+            {
+                Ok(result) => {
+                    if let Some(canvas) = weak.upgrade() {
+                        let state = match result {
+                            Ok(page) => WebFetchState::Ready(Rc::new(page)),
+                            Err(error) => WebFetchState::Failed(error),
+                        };
+                        canvas
+                            .imp()
+                            .web_pages
+                            .borrow_mut()
+                            .insert(url_for_cache.clone(), state);
+                        canvas.queue_draw();
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(canvas) = weak.upgrade() {
+                        canvas.imp().web_pages.borrow_mut().insert(
+                            url_for_cache.clone(),
+                            WebFetchState::Failed("网页抓取线程意外结束".to_string()),
+                        );
+                        canvas.queue_draw();
+                    }
+                    glib::ControlFlow::Break
+                }
+            });
+
+            WebFetchState::Loading
+        }
+
+        pub(crate) fn source_link_button_at(&self, point: Point) -> Option<SourceLinkInfo> {
+            let notebook = self.notebook.borrow();
+            let notebook = notebook.as_ref()?;
+            for face in notebook.faces.iter().rev() {
+                let links = source_links_for_face(notebook, &face.id);
+                if links.is_empty() {
+                    continue;
+                }
+                if jump_button_rect(face).contains(point) {
+                    return links.into_iter().next();
+                }
+            }
+            None
         }
 
         fn snapshot_scene(&self, snapshot: &gtk::Snapshot) {
@@ -152,18 +379,9 @@ mod imp {
                 return;
             };
 
-            // 场景内容全部进入一个“视口大小”的 Cairo 层，并在层内自行应用
-            // 平移/缩放。渲染节点因此永远是屏幕尺寸，不会在放大时膨胀成
-            // 巨大的节点；面框、文字与图片仍然共享完全相同的变换。
-            let cr =
-                snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
-            let _ = cr.save();
-            cr.translate(pan_x, pan_y);
-            cr.scale(zoom, zoom);
-
-            self.draw_scene(&cr, notebook, &context, &palette, zoom, visible);
-
-            let _ = cr.restore();
+            self.draw_scene(
+                snapshot, notebook, &context, &palette, zoom, visible, pan_x, pan_y, width, height,
+            );
 
             let status = format!(
                 "{}{} 个面 · {:.0}% · 拖动标题栏移动 · 双击编辑 · 空格/中键平移 · Ctrl+Z 撤销 · Ctrl+S 保存",
@@ -178,41 +396,94 @@ mod imp {
             draw_hud(snapshot, &context, width, height, &status, &palette);
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn draw_scene(
             &self,
-            cr: &cairo::Context,
+            snapshot: &gtk::Snapshot,
             notebook: &Notebook,
             context: &pango::Context,
             palette: &Palette,
             zoom: f64,
             visible: Rect,
+            pan_x: f64,
+            pan_y: f64,
+            width: f64,
+            height: f64,
         ) {
             let detailed = zoom >= 0.35;
             // 放宽裁剪边界，避免部分可见的元素在边界处突然消失。
             let cull = expand_rect(visible, 400.0);
 
-            draw_frames(cr, notebook, context, palette, cull);
-            draw_connectors(cr, notebook, context, palette, cull, detailed);
-            self.draw_faces(cr, notebook, context, palette, cull, detailed, zoom);
+            // 背景网络与连线共用一个视口大小的 Cairo 层。
+            let cr =
+                snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
+            let _ = cr.save();
+            cr.translate(pan_x, pan_y);
+            cr.scale(zoom, zoom);
+            draw_frames(&cr, notebook, context, palette, cull);
+            draw_connectors(&cr, notebook, context, palette, cull, detailed);
+            let _ = cr.restore();
+
+            self.draw_faces(
+                snapshot, notebook, context, palette, cull, detailed, zoom, pan_x, pan_y, width,
+                height,
+            );
         }
 
         #[allow(clippy::too_many_arguments)]
         fn draw_faces(
             &self,
-            cr: &cairo::Context,
+            snapshot: &gtk::Snapshot,
             notebook: &Notebook,
             context: &pango::Context,
             palette: &Palette,
             visible: Rect,
             detailed: bool,
             zoom: f64,
+            pan_x: f64,
+            pan_y: f64,
+            viewport_width: f64,
+            viewport_height: f64,
         ) {
             let selected = self.selected.borrow();
+            let viewport = Rect::new(0.0, 0.0, viewport_width, viewport_height);
             for face in &notebook.faces {
                 if !rects_intersect(face.rect, visible) {
                     continue;
                 }
                 let is_selected = selected.as_deref() == Some(face.id.as_str());
+                let line_refs = line_refs_for_face(notebook, &face.id);
+                let source_links = source_links_for_face(notebook, &face.id);
+                let has_jump = !source_links.is_empty();
+                let header_width = face.rect.width - 32.0 - if has_jump { 30.0 } else { 0.0 };
+
+                let face_screen = Rect::new(
+                    face.rect.x * zoom + pan_x,
+                    face.rect.y * zoom + pan_y,
+                    face.rect.width * zoom,
+                    face.rect.height * zoom,
+                );
+                let Some(node_bounds) = intersect_rect(face_screen, viewport) else {
+                    continue;
+                };
+                let media = if detailed {
+                    self.face_media(face)
+                } else {
+                    FaceMedia::None
+                };
+
+                let node_margin = 12.0 + 3.0 * zoom;
+                let node_rect = graphene::Rect::new(
+                    (node_bounds.x - node_margin) as f32,
+                    (node_bounds.y - node_margin) as f32,
+                    (node_bounds.width + node_margin * 2.0) as f32,
+                    (node_bounds.height + node_margin * 2.0) as f32,
+                );
+                let cr_owned = snapshot.append_cairo(&node_rect);
+                let cr = &cr_owned;
+                let _ = cr.save();
+                cr.translate(pan_x, pan_y);
+                cr.scale(zoom, zoom);
 
                 let _ = cr.save();
                 rounded_rect(cr, face.rect, 12.0);
@@ -240,13 +511,8 @@ mod imp {
                 cr.clip();
 
                 let type_text = type_label(face);
-                let type_layout = markdown::one_line_layout(
-                    context,
-                    &type_text,
-                    face.rect.width - 32.0,
-                    9.0,
-                    false,
-                );
+                let type_layout =
+                    markdown::one_line_layout(context, &type_text, header_width, 9.0, false);
                 show_layout(
                     cr,
                     &type_layout,
@@ -255,13 +521,8 @@ mod imp {
                     &palette.dim,
                 );
 
-                let title_layout = markdown::one_line_layout(
-                    context,
-                    &face.title,
-                    face.rect.width - 32.0,
-                    12.0,
-                    true,
-                );
+                let title_layout =
+                    markdown::one_line_layout(context, &face.title, header_width, 12.0, true);
                 show_layout(
                     cr,
                     &title_layout,
@@ -269,6 +530,10 @@ mod imp {
                     face.rect.y + 27.0,
                     &palette.title,
                 );
+
+                if has_jump {
+                    draw_source_link_button(cr, context, face, palette);
+                }
 
                 let body_x = face.rect.x + 16.0;
                 let body_y = face.rect.y + 60.0;
@@ -287,6 +552,7 @@ mod imp {
                             start,
                             end,
                             language,
+                            line_numbers,
                             ..
                         } => self.draw_source(
                             cr,
@@ -295,35 +561,21 @@ mod imp {
                             *start,
                             *end,
                             language.as_deref(),
+                            *line_numbers,
                             Rect::new(body_x, body_y, body_width, body_height),
+                            &line_refs,
+                            self.focused_line
+                                .borrow()
+                                .as_ref()
+                                .filter(|(focused_face, _)| focused_face == &face.id)
+                                .map(|(_, line)| *line),
                             palette,
                         ),
-                        FaceKind::Image { path, fit } => {
-                            self.draw_image(
+                        FaceKind::Image { .. } | FaceKind::Pdf { .. } | FaceKind::Web { .. } => {
+                            self.draw_media_cairo(
                                 cr,
                                 context,
-                                path,
-                                *fit,
-                                Rect::new(body_x, body_y, body_width, body_height),
-                                palette,
-                            );
-                        }
-                        FaceKind::Pdf { path, page } => {
-                            self.draw_pdf(
-                                cr,
-                                context,
-                                path,
-                                *page,
-                                Rect::new(body_x, body_y, body_width, body_height),
-                                palette,
-                            );
-                        }
-                        FaceKind::Web { url, snapshot } => {
-                            self.draw_web(
-                                cr,
-                                context,
-                                url,
-                                snapshot.as_deref(),
+                                &media,
                                 Rect::new(body_x, body_y, body_width, body_height),
                                 palette,
                             );
@@ -335,6 +587,18 @@ mod imp {
 
                 if is_selected {
                     draw_resize_handle(cr, face.rect, zoom, palette);
+                }
+                let _ = cr.restore();
+
+                if detailed && body_width > 1.0 && body_height > 1.0 {
+                    self.append_media(
+                        snapshot,
+                        &media,
+                        Rect::new(body_x, body_y, body_width, body_height),
+                        pan_x,
+                        pan_y,
+                        zoom,
+                    );
                 }
             }
         }
@@ -394,7 +658,10 @@ mod imp {
             start: Option<u32>,
             end: Option<u32>,
             language: Option<&str>,
+            line_numbers: LineNumberMode,
             area: Rect,
+            line_refs: &HashMap<u32, LineRefInfo>,
+            focused_line: Option<u32>,
             palette: &Palette,
         ) {
             let slice = match self.code_slice(path, start, end) {
@@ -432,7 +699,12 @@ mod imp {
                 let layout = mono_layout(context, "0", &font);
                 layout.pixel_size().0 as f64
             };
-            let last_number = slice.first_line as usize + lines.len().saturating_sub(1);
+            let last_number = match line_numbers {
+                LineNumberMode::Absolute => {
+                    slice.first_line as usize + lines.len().saturating_sub(1)
+                }
+                LineNumberMode::Relative => lines.len().max(1),
+            };
             let digits = last_number.max(1).to_string().len().max(3);
             let gutter_width = (digit_width * digits as f64 + 20.0).clamp(46.0, 110.0);
             let code_x = area.x + gutter_width + 10.0;
@@ -459,7 +731,32 @@ mod imp {
             let rows = ((area.height - top_padding) / row_height).floor().max(0.0) as usize;
             for (index, line) in lines.iter().take(rows).enumerate() {
                 let y = area.y + top_padding + index as f64 * row_height;
-                let number = slice.first_line + index as u32;
+                let absolute_line = slice.first_line + index as u32;
+                let is_ref = line_refs.contains_key(&absolute_line);
+                if is_ref || focused_line == Some(absolute_line) {
+                    let alpha = if focused_line == Some(absolute_line) {
+                        0.24
+                    } else {
+                        0.13
+                    };
+                    set_color(cr, &with_alpha(&palette.accent, alpha));
+                    cr.rectangle(area.x, y, area.width, row_height);
+                    let _ = cr.fill();
+
+                    set_color(cr, &with_alpha(&palette.accent, 0.75));
+                    cr.rectangle(area.x + gutter_width, y, 2.0, row_height);
+                    let _ = cr.fill();
+
+                    if is_ref {
+                        cr.arc(area.x + 9.0, y + row_height / 2.0, 2.4, 0.0, PI * 2.0);
+                        let _ = cr.fill();
+                    }
+                }
+
+                let number = match line_numbers {
+                    LineNumberMode::Absolute => absolute_line,
+                    LineNumberMode::Relative => index as u32 + 1,
+                };
                 let number_layout = mono_layout(context, &number.to_string(), &font);
                 let number_width = number_layout.pixel_size().0 as f64;
                 show_layout(
@@ -490,42 +787,22 @@ mod imp {
             let _ = cr.restore();
         }
 
-        fn texture_surface(
+        fn load_texture(
             &self,
             full: &Path,
             key: String,
             label: &str,
-        ) -> std::result::Result<Rc<cairo::ImageSurface>, String> {
-            if let Some(cached) = self.images.borrow().get(&key) {
-                return Ok(cached.clone());
+        ) -> std::result::Result<gdk::Texture, String> {
+            if let Some(cached) = self.textures.borrow().get(&key).cloned() {
+                return Ok(cached);
             }
-
             let texture = gdk::Texture::from_filename(full)
                 .map_err(|error| format!("无法加载 {label}：{error}"))?;
-            let width = texture.width().max(1);
-            let height = texture.height().max(1);
-            let stride = width as usize * 4;
-            let mut data = vec![0u8; stride * height as usize];
-            texture.download(&mut data, stride);
-
-            let surface = cairo::ImageSurface::create_for_data(
-                data,
-                cairo::Format::ARgb32,
-                width,
-                height,
-                stride as i32,
-            )
-            .map_err(|error| format!("无法创建 {label} 表面：{error}"))?;
-
-            let surface = Rc::new(surface);
-            self.images.borrow_mut().insert(key, surface.clone());
-            Ok(surface)
+            self.textures.borrow_mut().insert(key, texture.clone());
+            Ok(texture)
         }
 
-        fn image_surface(
-            &self,
-            path: &str,
-        ) -> std::result::Result<Rc<cairo::ImageSurface>, String> {
+        fn image_texture(&self, path: &str) -> std::result::Result<gdk::Texture, String> {
             let root = self
                 .workspace_root
                 .borrow()
@@ -533,14 +810,10 @@ mod imp {
                 .ok_or_else(|| "没有工作区根目录".to_string())?;
             let full = paths::safe_join(&root, path).map_err(|error| error.to_string())?;
             let key = format!("image:{}", full.to_string_lossy());
-            self.texture_surface(&full, key, path)
+            self.load_texture(&full, key, path)
         }
 
-        fn pdf_surface(
-            &self,
-            path: &str,
-            page: u32,
-        ) -> std::result::Result<Rc<cairo::ImageSurface>, String> {
+        fn pdf_texture(&self, path: &str, page: u32) -> std::result::Result<gdk::Texture, String> {
             let root = self
                 .workspace_root
                 .borrow()
@@ -585,180 +858,260 @@ mod imp {
                 }
             }
 
-            self.texture_surface(&rendered, key, &format!("{path} 第 {page} 页"))
+            self.load_texture(&rendered, key, &format!("{path} 第 {page} 页"))
         }
 
-        fn draw_surface(
-            cr: &cairo::Context,
-            surface: &cairo::ImageSurface,
-            fit: ImageFit,
-            area: Rect,
-        ) {
-            let image_width = surface.width().max(1) as f64;
-            let image_height = surface.height().max(1) as f64;
-            let scale = match fit {
-                ImageFit::Cover => (area.width / image_width).max(area.height / image_height),
-                ImageFit::Contain => (area.width / image_width).min(area.height / image_height),
-                ImageFit::Actual => 1.0,
-            };
-            let width = image_width * scale;
-            let height = image_height * scale;
-            let x = area.x + (area.width - width) / 2.0;
-            let y = area.y + (area.height - height) / 2.0;
-
-            let _ = cr.save();
-            cr.rectangle(area.x, area.y, area.width, area.height);
-            cr.clip();
-            cr.translate(x, y);
-            cr.scale(scale, scale);
-            let _ = cr.set_source_surface(surface, 0.0, 0.0);
-            let _ = cr.paint();
-            let _ = cr.restore();
+        fn face_media(&self, face: &Face) -> FaceMedia {
+            match &face.kind {
+                FaceKind::Image { path, fit } => FaceMedia::Image {
+                    texture: self.image_texture(path),
+                    fit: *fit,
+                },
+                FaceKind::Pdf { path, page } => FaceMedia::Pdf {
+                    texture: self.pdf_texture(path, *page),
+                },
+                FaceKind::Web { url, snapshot } => FaceMedia::Web {
+                    url: url.clone(),
+                    snapshot: snapshot
+                        .as_deref()
+                        .map(|snapshot| self.image_texture(snapshot)),
+                    fetch: self.ensure_web_fetch(url),
+                },
+                FaceKind::Note { .. } | FaceKind::Code { .. } => FaceMedia::None,
+            }
         }
 
-        fn draw_image(
+        fn draw_media_cairo(
             &self,
             cr: &cairo::Context,
             context: &pango::Context,
-            path: &str,
-            fit: ImageFit,
+            media: &FaceMedia,
             area: Rect,
             palette: &Palette,
         ) {
-            let surface = match self.image_surface(path) {
-                Ok(surface) => surface,
-                Err(message) => {
-                    let layout =
-                        markdown::plain_layout(context, &message, area.width, 10.0, false, false);
-                    show_layout(cr, &layout, area.x, area.y, &palette.error);
-                    return;
+            match media {
+                FaceMedia::Image {
+                    texture: Err(message),
+                    ..
                 }
-            };
-            Self::draw_surface(cr, &surface, fit, area);
-        }
-
-        fn draw_pdf(
-            &self,
-            cr: &cairo::Context,
-            context: &pango::Context,
-            path: &str,
-            page: u32,
-            area: Rect,
-            palette: &Palette,
-        ) {
-            let surface = match self.pdf_surface(path, page) {
-                Ok(surface) => surface,
-                Err(message) => {
+                | FaceMedia::Pdf {
+                    texture: Err(message),
+                } => {
                     let layout =
-                        markdown::plain_layout(context, &message, area.width, 10.0, false, false);
+                        markdown::plain_layout(context, message, area.width, 10.0, false, false);
                     show_layout(cr, &layout, area.x, area.y, &palette.error);
-                    return;
                 }
-            };
+                FaceMedia::Pdf { texture: Ok(_) } => {
+                    set_color(cr, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+                    cr.rectangle(area.x, area.y, area.width, area.height);
+                    let _ = cr.fill();
+                }
+                FaceMedia::Web {
+                    url,
+                    snapshot,
+                    fetch,
+                } => {
+                    let chrome_height = 26.0;
+                    let _ = cr.save();
+                    cr.rectangle(area.x, area.y, area.width, area.height);
+                    cr.clip();
 
-            set_color(cr, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
-            cr.rectangle(area.x, area.y, area.width, area.height);
-            let _ = cr.fill();
-            Self::draw_surface(cr, &surface, ImageFit::Contain, area);
+                    set_color(cr, &palette.code_bg);
+                    cr.rectangle(area.x, area.y, area.width, area.height);
+                    let _ = cr.fill();
+
+                    set_color(cr, &palette.code_gutter);
+                    cr.rectangle(area.x, area.y, area.width, chrome_height);
+                    let _ = cr.fill();
+
+                    set_color(cr, &palette.code_border);
+                    cr.set_line_width(1.0);
+                    cr.move_to(area.x, area.y + chrome_height + 0.5);
+                    cr.line_to(area.right(), area.y + chrome_height + 0.5);
+                    let _ = cr.stroke();
+
+                    let url_layout =
+                        markdown::one_line_layout(context, url, area.width - 24.0, 9.0, false);
+                    show_layout(
+                        cr,
+                        &url_layout,
+                        area.x + 12.0,
+                        area.y + 6.0,
+                        &palette.code_gutter_text,
+                    );
+
+                    let page_area = Rect::new(
+                        area.x,
+                        area.y + chrome_height + 1.0,
+                        area.width,
+                        area.height - chrome_height - 1.0,
+                    );
+                    let _ = cr.save();
+                    cr.rectangle(page_area.x, page_area.y, page_area.width, page_area.height);
+                    cr.clip();
+
+                    match fetch {
+                        WebFetchState::Ready(page) => {
+                            set_color(cr, &palette.code_bg);
+                            cr.rectangle(
+                                page_area.x,
+                                page_area.y,
+                                page_area.width,
+                                page_area.height,
+                            );
+                            let _ = cr.fill();
+
+                            let title_layout = markdown::one_line_layout(
+                                context,
+                                &page.title,
+                                page_area.width - 24.0,
+                                12.0,
+                                true,
+                            );
+                            show_layout(
+                                cr,
+                                &title_layout,
+                                page_area.x + 12.0,
+                                page_area.y + 10.0,
+                                &palette.title,
+                            );
+
+                            if !page.text.is_empty() {
+                                let body_layout = markdown::plain_layout(
+                                    context,
+                                    &page.text,
+                                    page_area.width - 24.0,
+                                    10.0,
+                                    false,
+                                    false,
+                                );
+                                show_layout(
+                                    cr,
+                                    &body_layout,
+                                    page_area.x + 12.0,
+                                    page_area.y + 34.0,
+                                    &palette.text,
+                                );
+                            }
+                        }
+                        WebFetchState::Loading => {
+                            let hint = format!("正在获取网页…\n{url}");
+                            let layout = markdown::plain_layout(
+                                context,
+                                &hint,
+                                page_area.width - 32.0,
+                                10.5,
+                                false,
+                                true,
+                            );
+                            show_layout(
+                                cr,
+                                &layout,
+                                page_area.x + 16.0,
+                                page_area.y + page_area.height / 2.0 - 22.0,
+                                &palette.dim,
+                            );
+                        }
+                        WebFetchState::Failed(message) => {
+                            if matches!(snapshot, Some(Ok(_))) {
+                                set_color(cr, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+                                cr.rectangle(
+                                    page_area.x,
+                                    page_area.y,
+                                    page_area.width,
+                                    page_area.height,
+                                );
+                                let _ = cr.fill();
+                            } else {
+                                let hint = format!("实时抓取失败：{message}");
+                                let layout = markdown::plain_layout(
+                                    context,
+                                    &hint,
+                                    page_area.width - 32.0,
+                                    10.5,
+                                    false,
+                                    true,
+                                );
+                                show_layout(
+                                    cr,
+                                    &layout,
+                                    page_area.x + 16.0,
+                                    page_area.y + 14.0,
+                                    &palette.error,
+                                );
+                            }
+                        }
+                    }
+
+                    let _ = cr.restore();
+
+                    set_color(cr, &palette.code_border);
+                    cr.set_line_width(1.0);
+                    cr.rectangle(
+                        area.x + 0.5,
+                        area.y + 0.5,
+                        area.width - 1.0,
+                        area.height - 1.0,
+                    );
+                    let _ = cr.stroke();
+
+                    let _ = cr.restore();
+                }
+                FaceMedia::Image { texture: Ok(_), .. } | FaceMedia::None => {}
+            }
         }
 
-        fn draw_web(
+        fn append_media(
             &self,
-            cr: &cairo::Context,
-            context: &pango::Context,
-            url: &str,
-            snapshot: Option<&str>,
+            snapshot: &gtk::Snapshot,
+            media: &FaceMedia,
             area: Rect,
-            palette: &Palette,
+            pan_x: f64,
+            pan_y: f64,
+            zoom: f64,
         ) {
-            let chrome_height = 26.0;
-            let _ = cr.save();
-            cr.rectangle(area.x, area.y, area.width, area.height);
-            cr.clip();
-
-            set_color(cr, &palette.code_bg);
-            cr.rectangle(area.x, area.y, area.width, area.height);
-            let _ = cr.fill();
-
-            set_color(cr, &palette.code_gutter);
-            cr.rectangle(area.x, area.y, area.width, chrome_height);
-            let _ = cr.fill();
-
-            set_color(cr, &palette.code_border);
-            cr.set_line_width(1.0);
-            cr.move_to(area.x, area.y + chrome_height + 0.5);
-            cr.line_to(area.right(), area.y + chrome_height + 0.5);
-            let _ = cr.stroke();
-
-            let url_layout = markdown::one_line_layout(context, url, area.width - 24.0, 9.0, false);
-            show_layout(
-                cr,
-                &url_layout,
-                area.x + 12.0,
-                area.y + 6.0,
-                &palette.code_gutter_text,
-            );
-
-            let page_area = Rect::new(
-                area.x,
-                area.y + chrome_height + 1.0,
-                area.width,
-                area.height - chrome_height - 1.0,
-            );
-            if let Some(snapshot) = snapshot {
-                set_color(cr, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
-                cr.rectangle(page_area.x, page_area.y, page_area.width, page_area.height);
-                let _ = cr.fill();
-                match self.image_surface(snapshot) {
-                    Ok(surface) => Self::draw_surface(cr, &surface, ImageFit::Contain, page_area),
-                    Err(message) => {
-                        let layout = markdown::plain_layout(
-                            context,
-                            &message,
-                            page_area.width - 16.0,
-                            10.0,
-                            false,
-                            true,
+            match media {
+                FaceMedia::Image {
+                    texture: Ok(texture),
+                    fit,
+                } => append_texture_with_fit(snapshot, texture, *fit, area, pan_x, pan_y, zoom),
+                FaceMedia::Pdf {
+                    texture: Ok(texture),
+                } => append_texture_with_fit(
+                    snapshot,
+                    texture,
+                    ImageFit::Contain,
+                    area,
+                    pan_x,
+                    pan_y,
+                    zoom,
+                ),
+                FaceMedia::Web {
+                    snapshot: Some(Ok(texture)),
+                    fetch,
+                    ..
+                } => {
+                    if matches!(fetch, WebFetchState::Failed(_)) {
+                        let chrome_height = 26.0;
+                        let page_area = Rect::new(
+                            area.x,
+                            area.y + chrome_height + 1.0,
+                            area.width,
+                            area.height - chrome_height - 1.0,
                         );
-                        show_layout(
-                            cr,
-                            &layout,
-                            page_area.x + 8.0,
-                            page_area.y + 12.0,
-                            &palette.error,
+                        append_texture_with_fit(
+                            snapshot,
+                            texture,
+                            ImageFit::Contain,
+                            page_area,
+                            pan_x,
+                            pan_y,
+                            zoom,
                         );
                     }
                 }
-            } else {
-                let hint = format!("静态网页 · 未附加快照\n{url}");
-                let layout = markdown::plain_layout(
-                    context,
-                    &hint,
-                    page_area.width - 32.0,
-                    10.5,
-                    false,
-                    true,
-                );
-                show_layout(
-                    cr,
-                    &layout,
-                    page_area.x + 16.0,
-                    page_area.y + page_area.height / 2.0 - 20.0,
-                    &palette.dim,
-                );
+                _ => {}
             }
-
-            set_color(cr, &palette.code_border);
-            cr.set_line_width(1.0);
-            cr.rectangle(
-                area.x + 0.5,
-                area.y + 0.5,
-                area.width - 1.0,
-                area.height - 1.0,
-            );
-            let _ = cr.stroke();
-
-            let _ = cr.restore();
         }
 
         fn fit_to_bounds(&self, width: f64, height: f64) {
@@ -814,7 +1167,9 @@ impl NotreeCanvas {
         *imp.selected.borrow_mut() = None;
         *imp.drag.borrow_mut() = None;
         *imp.pending_connector.borrow_mut() = None;
-        imp.images.borrow_mut().clear();
+        *imp.active_line.borrow_mut() = None;
+        *imp.focused_line.borrow_mut() = None;
+        imp.textures.borrow_mut().clear();
         imp.code_cache.borrow_mut().clear();
         imp.highlight_cache.borrow_mut().clear();
         imp.dirty.set(false);
@@ -976,6 +1331,8 @@ impl NotreeCanvas {
 
         *self.imp().selected.borrow_mut() = None;
         *self.imp().pending_connector.borrow_mut() = None;
+        *self.imp().active_line.borrow_mut() = None;
+        *self.imp().focused_line.borrow_mut() = None;
         self.imp().highlight_cache.borrow_mut().clear();
         self.imp().mark_dirty();
         self.imp().notify_selection();
@@ -1062,6 +1419,28 @@ impl NotreeCanvas {
         changed
     }
 
+    pub fn set_face_line_numbers(&self, face_id: &str, relative: bool) -> bool {
+        let mode = if relative {
+            LineNumberMode::Relative
+        } else {
+            LineNumberMode::Absolute
+        };
+        let mut changed = false;
+        if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut()
+            && let Some(face) = notebook.face_mut(face_id)
+            && let FaceKind::Code { line_numbers, .. } = &mut face.kind
+            && *line_numbers != mode
+        {
+            *line_numbers = mode;
+            changed = true;
+        }
+        if changed {
+            self.imp().mark_dirty();
+            self.queue_draw();
+        }
+        changed
+    }
+
     pub fn set_face_language(&self, face_id: &str, language: Option<&str>) -> bool {
         let requested = language
             .map(str::trim)
@@ -1088,8 +1467,11 @@ impl NotreeCanvas {
 
     pub fn clear_selection(&self) -> bool {
         let had_selection = self.imp().selected.borrow().is_some()
-            || self.imp().pending_connector.borrow().is_some();
+            || self.imp().pending_connector.borrow().is_some()
+            || self.imp().focused_line.borrow().is_some();
         *self.imp().pending_connector.borrow_mut() = None;
+        *self.imp().active_line.borrow_mut() = None;
+        *self.imp().focused_line.borrow_mut() = None;
         self.set_selected(None);
         had_selection
     }
@@ -1104,8 +1486,26 @@ impl NotreeCanvas {
             self.notify_status("请先选择一个起点面");
             return false;
         };
-        *self.imp().pending_connector.borrow_mut() = Some(id);
-        self.notify_status("连线模式：点击另一个面作为终点（Esc 取消）");
+        let anchor = self
+            .imp()
+            .active_line
+            .borrow()
+            .clone()
+            .filter(|(face_id, _)| face_id == &id)
+            .map(|(_, line)| line);
+        *self.imp().pending_connector.borrow_mut() = Some(PendingConnector {
+            from: id.clone(),
+            anchor,
+        });
+        if let Some(line) = anchor {
+            *self.imp().focused_line.borrow_mut() = Some((id, line));
+            self.queue_draw();
+            self.notify_status(&format!(
+                "连线模式：已锚定第 {line} 行；点击另一个面作为终点（Esc 取消）"
+            ));
+        } else {
+            self.notify_status("连线模式：点击另一个面作为终点（Esc 取消）");
+        }
         true
     }
 
@@ -1155,7 +1555,9 @@ impl NotreeCanvas {
         *imp.selected.borrow_mut() = None;
         *imp.drag.borrow_mut() = None;
         *imp.pending_connector.borrow_mut() = None;
-        imp.images.borrow_mut().clear();
+        *imp.active_line.borrow_mut() = None;
+        *imp.focused_line.borrow_mut() = None;
+        imp.textures.borrow_mut().clear();
         imp.code_cache.borrow_mut().clear();
         imp.highlight_cache.borrow_mut().clear();
         imp.mark_dirty();
@@ -1227,9 +1629,80 @@ impl NotreeCanvas {
         imp.zoom.set(zoom);
         imp.pan_x.set(width / 2.0 - center.x * zoom);
         imp.pan_y.set(height / 2.0 - center.y * zoom);
+        *imp.focused_line.borrow_mut() = None;
 
         self.set_selected(Some(face.id.clone()));
         self.queue_draw();
+    }
+
+    /// 跳转到源码面的某一行，并把该行放到视口中心。
+    pub fn focus_face_line(&self, face_id: &str, line: u32) {
+        let face = {
+            let notebook = self.imp().notebook.borrow();
+            notebook
+                .as_ref()
+                .and_then(|notebook| notebook.face(face_id).cloned())
+        };
+        let Some(face) = face else {
+            return;
+        };
+        let FaceKind::Code { start, end, .. } = &face.kind else {
+            self.focus_face(face_id);
+            return;
+        };
+
+        let width = self.width() as f64;
+        let height = self.height() as f64;
+        if width < 1.0 || height < 1.0 {
+            return;
+        }
+
+        let imp = self.imp();
+        let zoom = imp.zoom.get().max(0.9).clamp(0.06, 2.0);
+        let row_height = imp.source_row_height();
+        let start = start.unwrap_or(1);
+        let end = end.unwrap_or(u32::MAX).max(start);
+        let line = line.clamp(start, end);
+        let index = line.saturating_sub(start) as f64;
+        let target_y = face.rect.y + 60.0 + 4.0 + (index + 0.5) * row_height;
+
+        imp.zoom.set(zoom);
+        imp.pan_x.set(width / 2.0 - face.rect.center().x * zoom);
+        imp.pan_y.set(height / 2.0 - target_y * zoom);
+        *imp.focused_line.borrow_mut() = Some((face.id.clone(), line));
+        self.set_selected(Some(face.id));
+        self.queue_draw();
+    }
+
+    fn jump_to_source_link(&self, link: &SourceLinkInfo) {
+        self.focus_face_line(&link.source_face, link.line);
+        let title = {
+            let notebook = self.imp().notebook.borrow();
+            notebook
+                .as_ref()
+                .and_then(|notebook| {
+                    notebook
+                        .face(&link.source_face)
+                        .map(|face| face.title.clone())
+                })
+                .unwrap_or_else(|| link.path.clone())
+        };
+        self.notify_status(&format!("已跳转到{title} 第{}行", link.line));
+    }
+
+    fn jump_to_line_ref(&self, info: &LineRefInfo) {
+        let title = {
+            let notebook = self.imp().notebook.borrow();
+            notebook.as_ref().and_then(|notebook| {
+                notebook
+                    .face(&info.target_face)
+                    .map(|face| face.title.clone())
+            })
+        };
+        self.focus_face(&info.target_face);
+        if let Some(title) = title {
+            self.notify_status(&format!("已跳转到参考资料：{title}"));
+        }
     }
 
     pub fn zoom_in(&self) {
@@ -1267,8 +1740,8 @@ impl NotreeCanvas {
         let click = gtk::GestureClick::new();
         click.set_button(1);
         let this = self.clone();
-        click.connect_pressed(move |_, presses, x, y| {
-            this.handle_click(presses, x, y);
+        click.connect_pressed(move |controller, presses, x, y| {
+            this.handle_click(presses, x, y, controller.current_event_state());
         });
         self.add_controller(click);
 
@@ -1374,7 +1847,7 @@ impl NotreeCanvas {
         }
     }
 
-    fn handle_click(&self, presses: i32, x: f64, y: f64) {
+    fn handle_click(&self, presses: i32, x: f64, y: f64, state: gdk::ModifierType) {
         self.grab_focus();
         if self.imp().space_pressed.get() {
             return;
@@ -1383,12 +1856,14 @@ impl NotreeCanvas {
         let point = self.to_scene(x, y);
         let hit = self.face_at(point);
 
-        if let Some(source) = self.imp().pending_connector.borrow().clone() {
+        let pending = self.imp().pending_connector.borrow().clone();
+        if let Some(source) = pending {
             if let Some(target) = hit {
-                if target == source {
+                if target == source.from {
                     self.notify_status("请选择起点之外的另一个面");
                 } else {
-                    self.finish_connector(&source, &target);
+                    let to_anchor = self.source_line_at_point(&target, point);
+                    self.finish_connector(&source, &target, to_anchor);
                 }
             } else {
                 *self.imp().pending_connector.borrow_mut() = None;
@@ -1397,6 +1872,25 @@ impl NotreeCanvas {
             return;
         }
 
+        if let Some(link) = self.imp().source_link_button_at(point) {
+            self.jump_to_source_link(&link);
+            return;
+        }
+
+        if state.contains(gdk::ModifierType::CONTROL_MASK)
+            && let Some(info) = self.imp().line_ref_at(point)
+        {
+            self.jump_to_line_ref(&info);
+            return;
+        }
+
+        *self.imp().focused_line.borrow_mut() = None;
+        *self.imp().active_line.borrow_mut() = self
+            .imp()
+            .notebook
+            .borrow()
+            .as_ref()
+            .and_then(|notebook| self.imp().source_line_at(notebook, point));
         self.set_selected(hit.clone());
 
         if presses == 2
@@ -1414,11 +1908,20 @@ impl NotreeCanvas {
         }
     }
 
-    fn finish_connector(&self, from: &str, to: &str) {
+    /// 点击发生在一个面上时，返回该面源码行；用于在连线模式下生成行锚点。
+    fn source_line_at_point(&self, face_id: &str, point: Point) -> Option<u32> {
+        let notebook = self.imp().notebook.borrow();
+        let notebook = notebook.as_ref()?;
+        let (clicked_face, line) = self.imp().source_line_at(notebook, point)?;
+        (clicked_face == face_id).then_some(line)
+    }
+
+    fn finish_connector(&self, source: &PendingConnector, to: &str, to_anchor: Option<u32>) {
         let Some(notebook) = self.imp().notebook.borrow().clone() else {
             return;
         };
         let id = unique_id(&notebook, "c");
+        let anchored = source.anchor.is_some() || to_anchor.is_some();
 
         self.push_undo_checkpoint();
         if let Some(notebook) = self.imp().notebook.borrow_mut().as_mut() {
@@ -1426,21 +1929,27 @@ impl NotreeCanvas {
                 id,
                 kind: ConnectorKind::Arrow,
                 from: Endpoint {
-                    face: from.to_string(),
-                    anchor: None,
+                    face: source.from.clone(),
+                    anchor: source.anchor.map(Anchor::Line),
                 },
                 to: Endpoint {
                     face: to.to_string(),
-                    anchor: None,
+                    anchor: to_anchor.map(Anchor::Line),
                 },
                 label: None,
             });
         }
 
         *self.imp().pending_connector.borrow_mut() = None;
+        *self.imp().focused_line.borrow_mut() = None;
         self.imp().mark_dirty();
         self.set_selected(Some(to.to_string()));
-        self.notify_status("已添加连线");
+        self.queue_draw();
+        self.notify_status(if anchored {
+            "已添加带行锚点的连线"
+        } else {
+            "已添加连线"
+        });
     }
 
     fn begin_pan_drag(&self) {
@@ -1598,6 +2107,13 @@ impl NotreeCanvas {
         }
 
         let point = self.to_scene(x, y);
+        if self.imp().source_link_button_at(point).is_some()
+            || self.imp().line_ref_at(point).is_some()
+        {
+            self.set_cursor_from_name(Some("pointer"));
+            return;
+        }
+
         if self.resize_handle_at(point).is_some() {
             self.set_cursor_from_name(Some("nwse-resize"));
             return;
@@ -1885,6 +2401,14 @@ fn draw_connectors(
     }
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
+}
+
 fn expand_rect(rect: Rect, margin: f64) -> Rect {
     Rect::new(
         rect.x - margin,
@@ -1950,8 +2474,79 @@ fn type_label(face: &Face) -> String {
         }
         FaceKind::Image { .. } => "图片".to_string(),
         FaceKind::Pdf { page, .. } => format!("PDF · 第 {page} 页"),
-        FaceKind::Web { .. } => "静态网页".to_string(),
+        FaceKind::Web { .. } => "网页 · 直连抓取".to_string(),
     }
+}
+
+fn line_refs_for_face(notebook: &Notebook, face_id: &str) -> HashMap<u32, LineRefInfo> {
+    let mut refs = HashMap::new();
+    for connector in &notebook.connectors {
+        let endpoints = [&connector.from, &connector.to];
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            if endpoint.face != face_id {
+                continue;
+            }
+            let other = endpoints[1 - index];
+            let Some(Anchor::Line(line)) = endpoint.anchor else {
+                continue;
+            };
+            let Some(target) = notebook.face(&other.face) else {
+                continue;
+            };
+            if target.id == face_id {
+                continue;
+            }
+            refs.entry(line).or_insert_with(|| LineRefInfo {
+                target_face: target.id.clone(),
+                tooltip: format!("此行参考了{}", target.title),
+            });
+        }
+    }
+    refs
+}
+
+fn source_links_for_face(notebook: &Notebook, face_id: &str) -> Vec<SourceLinkInfo> {
+    let Some(face) = notebook.face(face_id) else {
+        return Vec::new();
+    };
+    if matches!(face.kind, FaceKind::Code { .. }) {
+        return Vec::new();
+    }
+
+    let mut links: Vec<SourceLinkInfo> = Vec::new();
+    for connector in &notebook.connectors {
+        let endpoints = [&connector.from, &connector.to];
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            if endpoint.face != face_id {
+                continue;
+            }
+            let other = endpoints[1 - index];
+            let Some(other_face) = notebook.face(&other.face) else {
+                continue;
+            };
+            let FaceKind::Code { path, .. } = &other_face.kind else {
+                continue;
+            };
+            let Some(Anchor::Line(line)) = other.anchor else {
+                continue;
+            };
+            if !links
+                .iter()
+                .any(|link| link.source_face == other_face.id && link.line == line)
+            {
+                links.push(SourceLinkInfo {
+                    source_face: other_face.id.clone(),
+                    path: path.clone(),
+                    line,
+                });
+            }
+        }
+    }
+    links
+}
+
+fn jump_button_rect(face: &Face) -> Rect {
+    Rect::new(face.rect.right() - 38.0, face.rect.y + 15.0, 24.0, 24.0)
 }
 
 fn unique_id(notebook: &Notebook, prefix: &str) -> String {
@@ -1982,6 +2577,33 @@ fn append_layout(
     snapshot.translate(&graphene::Point::new(x as f32, y as f32));
     snapshot.append_layout(layout, color);
     snapshot.restore();
+}
+
+fn draw_source_link_button(
+    cr: &cairo::Context,
+    context: &pango::Context,
+    face: &Face,
+    palette: &Palette,
+) {
+    let rect = jump_button_rect(face);
+    let _ = cr.save();
+    rounded_rect(cr, rect, 7.0);
+    set_color(cr, &with_alpha(&palette.accent, 0.16));
+    let _ = cr.fill_preserve();
+    set_color(cr, &with_alpha(&palette.accent, 0.55));
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    let layout = markdown::one_line_layout(context, "↗", rect.width - 4.0, 11.0, true);
+    let (width, height) = layout.pixel_size();
+    show_layout(
+        cr,
+        &layout,
+        rect.x + (rect.width - width as f64) / 2.0,
+        rect.y + (rect.height - height as f64) / 2.0,
+        &palette.accent,
+    );
+    let _ = cr.restore();
 }
 
 fn draw_resize_handle(cr: &cairo::Context, face: Rect, zoom: f64, palette: &Palette) {
@@ -2065,6 +2687,15 @@ fn set_color(cr: &cairo::Context, color: &gdk::RGBA) {
         color.blue() as f64,
         color.alpha() as f64,
     );
+}
+
+fn with_alpha(color: &gdk::RGBA, alpha: f32) -> gdk::RGBA {
+    gdk::RGBA::new(
+        color.red(),
+        color.green(),
+        color.blue(),
+        alpha * color.alpha(),
+    )
 }
 
 fn rounded_rect(cr: &cairo::Context, rect: Rect, radius: f64) {

@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use notree_core::model::{
-    Anchor, Connector, ConnectorKind, Endpoint, Face, FaceKind, Frame, ImageFit, Notebook, Rect,
+    Anchor, Connector, ConnectorKind, Endpoint, Face, FaceKind, Frame, ImageFit, LineNumberMode,
+    Notebook, Rect,
 };
 use notree_core::{Workspace, store, xml};
 
@@ -32,6 +33,7 @@ fn sample_notebook() -> Notebook {
                     end: Some(10),
                     revision: Some("HEAD".to_string()),
                     language: Some("Rust".to_string()),
+                    line_numbers: LineNumberMode::Relative,
                 },
             },
             Face {
@@ -117,6 +119,7 @@ fn rejects_path_escape() {
         end: None,
         revision: None,
         language: None,
+        line_numbers: LineNumberMode::Absolute,
     };
     let error = xml::to_string(&notebook).expect_err("must reject path escape");
     assert!(error.to_string().contains("路径非法"), "{error}");

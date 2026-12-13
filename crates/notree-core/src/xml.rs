@@ -5,7 +5,7 @@ use roxmltree::{Document, Node};
 use crate::error::{Error, Result};
 use crate::model::{
     Anchor, Connector, ConnectorKind, Endpoint, FORMAT_VERSION, Face, FaceKind, Frame, ImageFit,
-    Notebook, Rect,
+    LineNumberMode, Notebook, Rect,
 };
 
 /// 解析并校验一个 `.notree.xml` 文档。
@@ -220,6 +220,7 @@ fn write_face(output: &mut String, face: &Face, indent: &str) {
             end,
             revision,
             language,
+            line_numbers,
         } => {
             write!(output, "{inner}<code path=\"{}\"", escape(path))
                 .expect("writing to String cannot fail");
@@ -235,6 +236,10 @@ fn write_face(output: &mut String, face: &Face, indent: &str) {
             }
             if let Some(language) = language {
                 write!(output, " language=\"{}\"", escape(language))
+                    .expect("writing to String cannot fail");
+            }
+            if *line_numbers != LineNumberMode::Absolute {
+                write!(output, " line_numbers=\"{}\"", line_numbers.as_str())
                     .expect("writing to String cannot fail");
             }
             output.push_str("/>\n");
@@ -323,12 +328,18 @@ fn parse_face(node: Node<'_, '_>) -> Result<Face> {
             let end = optional_u32(code, "end")?;
             let revision = code.attribute("revision").map(str::to_owned);
             let language = code.attribute("language").map(str::to_owned);
+            let line_numbers = code
+                .attribute("line_numbers")
+                .map(LineNumberMode::parse)
+                .transpose()?
+                .unwrap_or_default();
             FaceKind::Code {
                 path,
                 start,
                 end,
                 revision,
                 language,
+                line_numbers,
             }
         }
         "image" => {

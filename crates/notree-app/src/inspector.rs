@@ -15,6 +15,8 @@ pub struct Inspector {
     title_entry: gtk::Entry,
     language_row: gtk::Box,
     language_dropdown: gtk::DropDown,
+    relative_row: gtk::Box,
+    relative_switch: gtk::Switch,
     web_row: gtk::Box,
     web_url_entry: gtk::Entry,
     body_view: gtk::TextView,
@@ -99,6 +101,16 @@ impl Inspector {
         language_row.append(&language_dropdown);
         content.append(&language_row);
 
+        let relative_row = gtk::Box::new(Orientation::Horizontal, 8);
+        let relative_switch = gtk::Switch::new();
+        relative_switch.set_valign(gtk::Align::Center);
+        let relative_label = gtk::Label::new(Some("相对行号（从区间首行显示 1）"));
+        relative_label.set_xalign(0.0);
+        relative_label.add_css_class("dim-label");
+        relative_row.append(&relative_switch);
+        relative_row.append(&relative_label);
+        content.append(&relative_row);
+
         let body_label = gtk::Label::new(Some("Markdown 正文"));
         body_label.set_xalign(0.0);
         body_label.add_css_class("dim-label");
@@ -158,6 +170,7 @@ impl Inspector {
             let title_entry = title_entry.clone();
             let body_view = body_view.clone();
             let language_dropdown = language_dropdown.clone();
+            let relative_switch = relative_switch.clone();
             let web_url_entry = web_url_entry.clone();
             let current_face = current_face.clone();
             let languages = languages.clone();
@@ -194,6 +207,7 @@ impl Inspector {
                         languages.get(selected as usize - 1).map(String::as_str)
                     };
                     canvas.set_face_language(&face_id, language);
+                    canvas.set_face_line_numbers(&face_id, relative_switch.is_active());
                 }
 
                 if is_web.get() {
@@ -216,6 +230,10 @@ impl Inspector {
         }
         {
             let push = push.clone();
+            relative_switch.connect_active_notify(move |_| push());
+        }
+        {
+            let push = push.clone();
             web_url_entry.connect_changed(move |_| push());
         }
 
@@ -233,6 +251,8 @@ impl Inspector {
             title_entry,
             language_row,
             language_dropdown,
+            relative_row,
+            relative_switch,
             web_row,
             web_url_entry,
             body_view,
@@ -288,6 +308,7 @@ impl Inspector {
                 start,
                 end,
                 language,
+                line_numbers,
                 ..
             } => {
                 let range = match (start, end) {
@@ -310,6 +331,8 @@ impl Inspector {
                     .map(|position| position as u32 + 1)
                     .unwrap_or(0);
                 self.language_dropdown.set_selected(index);
+                self.relative_switch
+                    .set_active(*line_numbers == notree_core::LineNumberMode::Relative);
             }
             FaceKind::Image { path, .. } => {
                 self.kind_label.set_text("图片");
@@ -320,11 +343,13 @@ impl Inspector {
                 self.info_label.set_text(path);
             }
             FaceKind::Web { url, snapshot } => {
-                self.kind_label.set_text("静态网页");
+                self.kind_label.set_text("网页 · 直连抓取");
                 self.web_url_entry.set_text(url);
                 let info = match snapshot {
-                    Some(snapshot) => format!("快照：{snapshot}"),
-                    None => "未附加快照；可在工具栏重新添加网页面".to_string(),
+                    Some(snapshot) => {
+                        format!("浏览器 UA 直连抓取；失败时回退到快照：{snapshot}")
+                    }
+                    None => "使用浏览器 UA 抓取标题与正文；不加载 WebKit".to_string(),
                 };
                 self.info_label.set_text(&info);
             }
@@ -333,6 +358,7 @@ impl Inspector {
         self.body_label.set_visible(note);
         self.body_scroller.set_visible(note);
         self.language_row.set_visible(code);
+        self.relative_row.set_visible(code);
         self.web_row.set_visible(web);
         self.populating.set(false);
         self.widget.set_visible(true);

@@ -135,6 +135,7 @@ impl Notebook {
                     end,
                     revision: _,
                     language,
+                    line_numbers: _,
                 } => {
                     paths::validate_repo_path(path)?;
                     if let Some(language) = language
@@ -278,6 +279,8 @@ pub enum FaceKind {
         revision: Option<String>,
         /// 显式指定的语法高亮语言；`None` 表示按文件扩展名自动检测。
         language: Option<String>,
+        /// 行号显示方式；链接与锚点始终使用文件的绝对行号。
+        line_numbers: LineNumberMode,
     },
     Image {
         path: String,
@@ -303,6 +306,31 @@ impl FaceKind {
             FaceKind::Image { .. } => "image",
             FaceKind::Pdf { .. } => "pdf",
             FaceKind::Web { .. } => "web",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineNumberMode {
+    #[default]
+    Absolute,
+    /// 从引用区间第一行开始显示 1..N。
+    Relative,
+}
+
+impl LineNumberMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineNumberMode::Absolute => "absolute",
+            LineNumberMode::Relative => "relative",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "absolute" => Ok(LineNumberMode::Absolute),
+            "relative" => Ok(LineNumberMode::Relative),
+            other => Err(Error::Invalid(format!("未知的行号模式：{other}"))),
         }
     }
 }
