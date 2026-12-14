@@ -12,7 +12,7 @@ use libadwaita::prelude::*;
 use notree_core::model::{FORMAT_VERSION, Notebook};
 use notree_core::{FaceKind, Workspace, git, store, workspace};
 
-use crate::canvas::NotreeCanvas;
+use crate::canvas::{MacroRequest, NotreeCanvas};
 use crate::find::{FindBar, FindItem};
 use crate::git_ui;
 use crate::inspector::Inspector;
@@ -27,20 +27,50 @@ type SaveFn = Rc<dyn Fn() -> bool>;
 type RefreshFn = Rc<dyn Fn()>;
 type OpenObserver = Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>>;
 
-pub fn run(workspace_path: PathBuf) -> glib::ExitCode {
+pub fn run(workspace_path: Option<PathBuf>) -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
 
+    app.connect_startup(|_| {
+        gtk::Window::set_default_icon_name(APP_ID);
+        toolbar::install_css();
+        settings::install_font_styles();
+        settings::apply_color_scheme();
+    });
     app.connect_activate(move |app| {
-        build_window(app, workspace_path.clone());
+        if let Some(window) = app.active_window() {
+            window.present();
+        } else if let Some(path) = &workspace_path {
+            build_window(app, path.clone());
+        } else {
+            choose_workspace(app);
+        }
     });
 
     app.run_with_args(&["notree"])
 }
 
-fn build_window(app: &adw::Application, workspace_path: PathBuf) {
-    toolbar::install_css();
-    settings::apply_color_scheme();
+fn choose_workspace(app: &adw::Application) {
+    let dialog = gtk::FileDialog::builder().title("选择工作区目录").build();
+    let app = app.clone();
+    let hold = app.hold();
+    dialog.select_folder(
+        None::<&gtk::Window>,
+        None::<&gtk::gio::Cancellable>,
+        move |result| {
+            match result {
+                Ok(folder) => match folder.path() {
+                    Some(path) => build_window(&app, path),
+                    None => show_error_window(&app, "请选择本地目录"),
+                },
+                Err(error) if error.matches(gtk::DialogError::Dismissed) => {}
+                Err(error) => show_error_window(&app, &error.to_string()),
+            }
+            drop(hold);
+        },
+    );
+}
 
+fn build_window(app: &adw::Application, workspace_path: PathBuf) {
     let workspace = match Workspace::open(&workspace_path) {
         Ok(workspace) => workspace,
         Err(error) => {
@@ -235,7 +265,7 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
                     };
                     let title = format!("{} · L{from}–{to}", file_stem(&path));
                     let rows = to.saturating_sub(from) + 1;
-                    let height = (76.0 + rows as f64 * 22.0 + 18.0).clamp(180.0, 1200.0);
+                    let height = canvas.source_face_height(rows);
                     canvas.add_face(
                         title,
                         FaceKind::Code {
@@ -274,12 +304,11 @@ fn build_window(app: &adw::Application, workspace_path: PathBuf) {
         let window = window.clone();
         let root = workspace.root().to_path_buf();
         let toast_overlay = toast_overlay.clone();
-        canvas.set_macro_handler(move |title, command| {
+        canvas.set_macro_handler(move |request| {
             present_macro_confirmation(
                 window.upcast_ref::<gtk::Window>(),
                 &root,
-                &title,
-                &command,
+                request,
                 &toast_overlay,
             );
         });
@@ -1084,10 +1113,10 @@ fn file_stem(path: &std::path::Path) -> String {
 fn present_macro_confirmation(
     parent: &gtk::Window,
     root: &Path,
-    title: &str,
-    command: &str,
+    request: MacroRequest,
     toast_overlay: &adw::ToastOverlay,
 ) {
+    let title = &request.title;
     let dialog = adw::AlertDialog::new(
         Some("确认执行宏命令"),
         Some(&format!(
@@ -1098,12 +1127,13 @@ fn present_macro_confirmation(
     let command_view = gtk::TextView::new();
     command_view.set_editable(false);
     command_view.set_monospace(true);
+    command_view.add_css_class("notree-code");
     command_view.set_wrap_mode(gtk::WrapMode::WordChar);
     command_view.set_left_margin(10);
     command_view.set_right_margin(10);
     command_view.set_top_margin(8);
     command_view.set_bottom_margin(8);
-    command_view.buffer().set_text(command);
+    command_view.buffer().set_text(&request.command);
     let command_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
@@ -1121,18 +1151,10 @@ fn present_macro_confirmation(
 
     let parent_for_response = parent.clone();
     let root = root.to_path_buf();
-    let title = title.to_string();
-    let command = command.to_string();
     let toast_overlay = toast_overlay.clone();
     dialog.connect_response(None, move |_, response| {
         if response == "run" {
-            run_macro_command(
-                &parent_for_response,
-                &root,
-                &title,
-                &command,
-                &toast_overlay,
-            );
+            run_macro_command(&parent_for_response, &root, request.clone(), &toast_overlay);
         }
     });
     dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
@@ -1141,13 +1163,12 @@ fn present_macro_confirmation(
 fn run_macro_command(
     parent: &gtk::Window,
     root: &Path,
-    title: &str,
-    command: &str,
+    request: MacroRequest,
     toast_overlay: &adw::ToastOverlay,
 ) {
     let (sender, receiver) = std::sync::mpsc::channel();
     let root_for_thread = root.to_path_buf();
-    let command_for_thread = command.to_string();
+    let command_for_thread = request.command.clone();
     std::thread::spawn(move || {
         let result = std::process::Command::new("sh")
             .arg("-c")
@@ -1162,20 +1183,19 @@ fn run_macro_command(
     toast_overlay.add_toast(toast_message);
 
     let parent = parent.clone();
-    let title = title.to_string();
     let toast_overlay = toast_overlay.clone();
     glib::timeout_add_local(
         std::time::Duration::from_millis(100),
         move || match receiver.try_recv() {
             Ok(result) => {
-                show_macro_result(&parent, &title, result, &toast_overlay);
+                show_macro_result(&parent, &request, result, &toast_overlay);
                 glib::ControlFlow::Break
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 show_macro_result(
                     &parent,
-                    &title,
+                    &request,
                     Err(std::io::Error::other("命令执行线程意外结束")),
                     &toast_overlay,
                 );
@@ -1187,7 +1207,7 @@ fn run_macro_command(
 
 fn show_macro_result(
     parent: &gtk::Window,
-    title: &str,
+    request: &MacroRequest,
     result: std::io::Result<std::process::Output>,
     toast_overlay: &adw::ToastOverlay,
 ) {
@@ -1218,6 +1238,8 @@ fn show_macro_result(
         Err(error) => (false, error.to_string(), String::new()),
     };
 
+    request.finish(success);
+    let title = &request.title;
     let dialog = adw::AlertDialog::new(
         Some(if success {
             "宏执行完成"
@@ -1230,6 +1252,7 @@ fn show_macro_result(
         let output_view = gtk::TextView::new();
         output_view.set_editable(false);
         output_view.set_monospace(true);
+        output_view.add_css_class("notree-code");
         output_view.set_wrap_mode(gtk::WrapMode::WordChar);
         output_view.set_left_margin(10);
         output_view.set_right_margin(10);

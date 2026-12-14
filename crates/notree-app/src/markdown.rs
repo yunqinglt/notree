@@ -6,9 +6,6 @@
 use gtk::pango;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-const BODY_PT: f32 = 11.0;
-const CODE_PT: f32 = 9.5;
-
 pub fn note_layout(
     context: &pango::Context,
     markdown: &str,
@@ -32,9 +29,9 @@ pub fn one_line_layout(
     size_pt: f32,
     bold: bool,
 ) -> pango::Layout {
-    let layout = base_layout(context, text, size_pt, bold, false);
+    let layout = base_layout(context, text, size_pt, bold);
     layout.set_width(pango_units(width.max(1.0)));
-    layout.set_height(pango_units(size_pt as f64 * 1.8 * pango::SCALE as f64));
+    layout.set_height(-1);
     layout.set_ellipsize(pango::EllipsizeMode::End);
     layout.set_single_paragraph_mode(true);
     layout
@@ -49,7 +46,7 @@ pub fn plain_layout(
     bold: bool,
     center: bool,
 ) -> pango::Layout {
-    let layout = base_layout(context, text, size_pt, bold, false);
+    let layout = base_layout(context, text, size_pt, bold);
     layout.set_width(pango_units(width.max(1.0)));
     layout.set_wrap(pango::WrapMode::WordChar);
     if center {
@@ -58,18 +55,12 @@ pub fn plain_layout(
     layout
 }
 
-fn base_layout(
-    context: &pango::Context,
-    text: &str,
-    size_pt: f32,
-    bold: bool,
-    monospace: bool,
-) -> pango::Layout {
+fn base_layout(context: &pango::Context, text: &str, size_pt: f32, bold: bool) -> pango::Layout {
     let layout = pango::Layout::new(context);
     layout.set_text(text);
 
     let mut description = pango::FontDescription::new();
-    description.set_family(if monospace { "Monospace" } else { "Sans" });
+    description.set_family("Sans");
     description.set_size((size_pt * pango::SCALE as f32) as i32);
     if bold {
         description.set_weight(pango::Weight::Bold);
@@ -93,7 +84,7 @@ struct MarkdownBuilder {
     attrs: pango::AttrList,
     strong_starts: Vec<usize>,
     emphasis_starts: Vec<usize>,
-    heading: Option<(usize, f32)>,
+    heading: Option<(usize, f64)>,
     code_block_start: Option<usize>,
     lists: Vec<ListState>,
 }
@@ -119,12 +110,7 @@ impl MarkdownBuilder {
             match event {
                 Event::Start(tag) => self.start(tag),
                 Event::End(tag) => self.end(tag),
-                Event::Text(text) => self.text.push_str(&text),
-                Event::Code(text) => {
-                    let start = self.text.len();
-                    self.text.push_str(&text);
-                    self.add_monospace(start, self.text.len());
-                }
+                Event::Text(text) | Event::Code(text) => self.text.push_str(&text),
                 Event::SoftBreak => self.text.push(' '),
                 Event::HardBreak => self.ensure_line_start(),
                 Event::Rule => {
@@ -149,7 +135,7 @@ impl MarkdownBuilder {
             }
             Tag::Heading { level, .. } => {
                 self.ensure_blank_line();
-                self.heading = Some((self.text.len(), heading_pt(level)));
+                self.heading = Some((self.text.len(), heading_scale(level)));
             }
             Tag::BlockQuote(_) => self.ensure_blank_line(),
             Tag::CodeBlock(_) => {
@@ -189,9 +175,9 @@ impl MarkdownBuilder {
             TagEnd::Paragraph => self.ensure_line_start(),
             TagEnd::Heading(_) => {
                 self.ensure_line_start();
-                if let Some((start, size_pt)) = self.heading.take() {
+                if let Some((start, scale)) = self.heading.take() {
                     let end = self.text.len();
-                    self.add_size(start, end, size_pt);
+                    self.insert(pango::AttrFloat::new_scale(scale), start, end);
                     self.add_bold(start, end);
                 }
             }
@@ -200,8 +186,7 @@ impl MarkdownBuilder {
                 self.ensure_line_start();
                 if let Some(start) = self.code_block_start.take() {
                     let end = self.text.len();
-                    self.add_monospace(start, end);
-                    self.add_size(start, end, CODE_PT);
+                    self.insert(pango::AttrFloat::new_scale(0.9), start, end);
                 }
             }
             TagEnd::List(_) => {
@@ -250,18 +235,6 @@ impl MarkdownBuilder {
         self.insert(pango::AttrInt::new_style(pango::Style::Italic), start, end);
     }
 
-    fn add_monospace(&self, start: usize, end: usize) {
-        self.insert(pango::AttrString::new_family("Monospace"), start, end);
-    }
-
-    fn add_size(&self, start: usize, end: usize, size_pt: f32) {
-        self.insert(
-            pango::AttrSize::new((size_pt * pango::SCALE as f32) as i32),
-            start,
-            end,
-        );
-    }
-
     fn insert(&self, attr: impl Into<pango::Attribute>, start: usize, end: usize) {
         if end <= start || start > u32::MAX as usize || end > u32::MAX as usize {
             return;
@@ -279,7 +252,9 @@ impl MarkdownBuilder {
             self.text
         };
 
-        let layout = base_layout(context, &text, BODY_PT, false, false);
+        let layout = pango::Layout::new(context);
+        layout.set_text(&text);
+        layout.set_font_description(Some(&crate::settings::note_font_description()));
         layout.set_attributes(Some(&self.attrs));
         layout.set_width(pango_units(width));
         layout.set_height(pango_units(height));
@@ -289,11 +264,11 @@ impl MarkdownBuilder {
     }
 }
 
-fn heading_pt(level: HeadingLevel) -> f32 {
+fn heading_scale(level: HeadingLevel) -> f64 {
     match level {
-        HeadingLevel::H1 => 18.0,
-        HeadingLevel::H2 => 15.0,
-        HeadingLevel::H3 => 13.0,
-        _ => 11.5,
+        HeadingLevel::H1 => 1.5,
+        HeadingLevel::H2 => 1.3,
+        HeadingLevel::H3 => 1.15,
+        _ => 1.05,
     }
 }

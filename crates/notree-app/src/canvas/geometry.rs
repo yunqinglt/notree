@@ -5,6 +5,16 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use gtk::{cairo, gdk, graphene};
 use notree_core::{Connector, Face, Notebook, Point, Rect};
 
+pub(super) const TITLE_HEIGHT: f64 = 20.0;
+pub(super) const FACE_PADDING: f64 = 5.0;
+pub(super) const FACE_RADIUS: f64 = 2.0;
+pub(super) const CODE_TOP_PADDING: f64 = 4.0;
+pub(super) const DETAIL_ZOOM: f64 = 0.35;
+
+pub(super) fn stroke_width(selected: bool, zoom: f64) -> f64 {
+    if selected { 2.0 / zoom } else { 1.0 / zoom }
+}
+
 pub(crate) fn scene_rect_to_screen(
     rect: Rect,
     pan_x: f64,
@@ -119,25 +129,27 @@ pub(crate) fn rects_intersect(a: Rect, b: Rect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
 
-pub(crate) fn jump_button_rect(face: &Face) -> Rect {
-    Rect::new(face.rect.right() - 38.0, face.rect.y + 15.0, 24.0, 24.0)
+pub(super) fn in_title_bar(face: &Face, point: Point) -> bool {
+    face.rect.contains(point) && point.y < face.rect.y + TITLE_HEIGHT
 }
 
-pub(crate) fn code_copy_button_rect(face: &Face) -> Rect {
-    Rect::new(face.rect.right() - 38.0, face.rect.y + 15.0, 24.0, 24.0)
-}
-
-pub(crate) fn code_body_rect(face: &Face) -> Rect {
+pub(super) fn title_button_rect(face: &Face) -> Rect {
+    let size = TITLE_HEIGHT - 4.0;
     Rect::new(
-        face.rect.x + 16.0,
-        face.rect.y + 60.0,
-        face.rect.width - 32.0,
-        face.rect.height - 76.0,
+        face.rect.right() - FACE_PADDING - size,
+        face.rect.y + (TITLE_HEIGHT - size) / 2.0,
+        size,
+        size,
     )
 }
 
-pub(crate) fn macro_button_rect(face: &Face) -> Rect {
-    code_body_rect(face)
+pub(super) fn face_body_rect(face: &Face) -> Rect {
+    Rect::new(
+        face.rect.x + FACE_PADDING,
+        face.rect.y + TITLE_HEIGHT + FACE_PADDING,
+        (face.rect.width - 2.0 * FACE_PADDING).max(0.0),
+        (face.rect.height - TITLE_HEIGHT - 2.0 * FACE_PADDING).max(0.0),
+    )
 }
 
 pub(crate) fn connector_geometry(

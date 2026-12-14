@@ -49,7 +49,7 @@ pub struct Inspector {
 impl Inspector {
     pub fn new(canvas: &NotreeCanvas) -> Self {
         let widget = gtk::Box::new(Orientation::Vertical, 0);
-        widget.add_css_class("card");
+        widget.add_css_class("canvas-inspector");
         widget.set_halign(gtk::Align::End);
         widget.set_valign(gtk::Align::Start);
         widget.set_margin_top(12);
@@ -456,8 +456,11 @@ impl Inspector {
 
     fn populate_face(&self, face: &Face) {
         self.title_entry.set_text(&face.title);
+        self.body_view.remove_css_class("notree-note");
+        self.body_view.remove_css_class("notree-code");
         match &face.kind {
             FaceKind::Note { markdown } => {
+                self.body_view.add_css_class("notree-note");
                 self.is_note.set(true);
                 self.kind_label.set_text("笔记 · Markdown");
                 self.info_label
@@ -523,6 +526,7 @@ impl Inspector {
                 self.web_row.set_visible(true);
             }
             FaceKind::Macro { enabled, command } => {
+                self.body_view.add_css_class("notree-code");
                 self.is_macro.set(true);
                 self.kind_label.set_text("宏 · 命令按钮");
                 self.info_label.set_text(

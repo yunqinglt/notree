@@ -1,0 +1,28 @@
+pkgbase = notree
+	pkgdesc = Local canvas notebook for Git repositories, Markdown and source references
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/yunqinglt/notree
+	arch = x86_64
+	license = LicenseRef-Notree
+	checkdepends = desktop-file-utils
+	makedepends = cargo
+	makedepends = cmake
+	depends = bash
+	depends = ca-certificates
+	depends = cairo
+	depends = git
+	depends = glib2
+	depends = glibc
+	depends = graphene
+	depends = gtk4>=1:4.16
+	depends = libadwaita>=1:1.5
+	depends = libgcc
+	depends = pango
+	optdepends = poppler: PDF page previews using pdftoppm
+	options = !debug
+	options = !lto
+	source = https://github.com/yunqinglt/notree/releases/download/v0.1.0/notree-0.1.0.tar.gz
+	sha256sums = 9d0dac89b61dae8bc1618f9b7b73b865f6d28c3f7b2713584ac990dddd1551eb
+
+pkgname = notree

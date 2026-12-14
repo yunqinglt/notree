@@ -60,6 +60,8 @@ pub(crate) struct Palette {
     pub(crate) code_gutter: gdk::RGBA,
     pub(crate) code_gutter_text: gdk::RGBA,
     pub(crate) code_border: gdk::RGBA,
+    pub(crate) success: gdk::RGBA,
+    pub(crate) warning: gdk::RGBA,
     pub(crate) error: gdk::RGBA,
     pub(crate) label_background: gdk::RGBA,
     pub(crate) hud_background: gdk::RGBA,
@@ -67,16 +69,32 @@ pub(crate) struct Palette {
 
 impl Palette {
     pub(crate) fn current() -> Self {
-        if adw::StyleManager::default().is_dark() {
+        Self::for_theme(adw::StyleManager::default().is_dark())
+    }
+
+    pub(super) fn for_theme(dark: bool) -> Self {
+        let background = if dark {
+            gdk::RGBA::new(0.118, 0.118, 0.125, 1.0)
+        } else {
+            gdk::RGBA::new(0.946, 0.95, 0.955, 1.0)
+        };
+        let lighten = |channel: f32| channel + (1.0 - channel) * if dark { 0.05 } else { 0.7 };
+        let card = gdk::RGBA::new(
+            lighten(background.red()),
+            lighten(background.green()),
+            lighten(background.blue()),
+            1.0,
+        );
+        if dark {
             Self {
                 dark: true,
-                background: gdk::RGBA::new(0.118, 0.118, 0.125, 1.0),
-                grid: gdk::RGBA::new(1.0, 1.0, 1.0, 0.055),
+                background,
+                grid: gdk::RGBA::new(1.0, 1.0, 1.0, 0.045),
                 frame_fill: gdk::RGBA::new(1.0, 1.0, 1.0, 0.025),
                 frame_border: gdk::RGBA::new(1.0, 1.0, 1.0, 0.14),
                 frame_text: gdk::RGBA::new(1.0, 1.0, 1.0, 0.55),
-                card: gdk::RGBA::new(0.165, 0.165, 0.175, 1.0),
-                card_border: gdk::RGBA::new(1.0, 1.0, 1.0, 0.12),
+                card,
+                card_border: gdk::RGBA::new(1.0, 1.0, 1.0, 0.20),
                 separator: gdk::RGBA::new(1.0, 1.0, 1.0, 0.08),
                 title: gdk::RGBA::new(0.96, 0.96, 0.97, 1.0),
                 text: gdk::RGBA::new(0.88, 0.88, 0.9, 1.0),
@@ -87,20 +105,22 @@ impl Palette {
                 code_gutter: gdk::RGBA::new(0.088, 0.09, 0.103, 1.0),
                 code_gutter_text: gdk::RGBA::new(1.0, 1.0, 1.0, 0.32),
                 code_border: gdk::RGBA::new(1.0, 1.0, 1.0, 0.07),
-                error: gdk::RGBA::new(0.95, 0.55, 0.5, 1.0),
+                success: gdk::RGBA::new(0.32, 0.82, 0.50, 1.0),
+                warning: gdk::RGBA::new(1.0, 0.80, 0.21, 1.0),
+                error: gdk::RGBA::new(1.0, 0.43, 0.42, 1.0),
                 label_background: gdk::RGBA::new(0.12, 0.12, 0.13, 0.94),
                 hud_background: gdk::RGBA::new(0.08, 0.08, 0.09, 0.82),
             }
         } else {
             Self {
                 dark: false,
-                background: gdk::RGBA::new(0.965, 0.96, 0.95, 1.0),
-                grid: gdk::RGBA::new(0.0, 0.0, 0.0, 0.06),
+                background,
+                grid: gdk::RGBA::new(0.0, 0.0, 0.0, 0.04),
                 frame_fill: gdk::RGBA::new(0.0, 0.0, 0.0, 0.018),
                 frame_border: gdk::RGBA::new(0.0, 0.0, 0.0, 0.13),
                 frame_text: gdk::RGBA::new(0.0, 0.0, 0.0, 0.5),
-                card: gdk::RGBA::new(1.0, 1.0, 1.0, 1.0),
-                card_border: gdk::RGBA::new(0.0, 0.0, 0.0, 0.10),
+                card,
+                card_border: gdk::RGBA::new(0.0, 0.0, 0.0, 0.20),
                 separator: gdk::RGBA::new(0.0, 0.0, 0.0, 0.07),
                 title: gdk::RGBA::new(0.10, 0.10, 0.11, 1.0),
                 text: gdk::RGBA::new(0.17, 0.17, 0.18, 1.0),
@@ -111,7 +131,9 @@ impl Palette {
                 code_gutter: gdk::RGBA::new(0.945, 0.948, 0.958, 1.0),
                 code_gutter_text: gdk::RGBA::new(0.0, 0.0, 0.0, 0.34),
                 code_border: gdk::RGBA::new(0.0, 0.0, 0.0, 0.07),
-                error: gdk::RGBA::new(0.76, 0.18, 0.14, 1.0),
+                success: gdk::RGBA::new(0.08, 0.55, 0.27, 1.0),
+                warning: gdk::RGBA::new(0.88, 0.65, 0.02, 1.0),
+                error: gdk::RGBA::new(0.82, 0.16, 0.14, 1.0),
                 label_background: gdk::RGBA::new(0.98, 0.98, 0.97, 0.96),
                 hud_background: gdk::RGBA::new(1.0, 1.0, 1.0, 0.85),
             }
@@ -152,31 +174,23 @@ pub(crate) fn draw_grid(
     let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
     set_color(&cr, &palette.grid);
 
-    let mut step = 100.0;
-    while step * zoom < 24.0 {
+    let mut step = 40.0 * zoom;
+    while step < 24.0 {
         step *= 2.0;
     }
-    while step * zoom > 160.0 {
+    while step > 64.0 {
         step /= 2.0;
     }
 
-    let left = -pan_x / zoom;
-    let top = -pan_y / zoom;
-    let right = (width - pan_x) / zoom;
-    let bottom = (height - pan_y) / zoom;
-    let start_x = (left / step).floor() * step;
-    let start_y = (top / step).floor() * step;
-
-    let mut x = start_x;
-    while x <= right {
-        let screen_x = x * zoom + pan_x;
-        let mut y = start_y;
-        while y <= bottom {
-            let screen_y = y * zoom + pan_y;
-            cr.rectangle(screen_x - 1.0, screen_y - 1.0, 2.0, 2.0);
-            y += step;
-        }
-        x += step;
+    let mut column = pan_x.rem_euclid(step);
+    while column < width {
+        cr.rectangle(column.floor(), 0.0, 1.0, height);
+        column += step;
+    }
+    let mut row = pan_y.rem_euclid(step);
+    while row < height {
+        cr.rectangle(0.0, row.floor(), width, 1.0);
+        row += step;
     }
     let _ = cr.fill();
 }
@@ -187,6 +201,7 @@ pub(crate) fn draw_frames(
     context: &pango::Context,
     palette: &Palette,
     visible: Rect,
+    zoom: f64,
     selected: Option<&SceneSelection>,
 ) {
     for frame in &notebook.frames {
@@ -199,7 +214,7 @@ pub(crate) fn draw_frames(
         );
 
         let _ = cr.save();
-        rounded_rect(cr, frame.rect, 14.0);
+        rounded_rect(cr, frame.rect, FACE_RADIUS);
         set_color(
             cr,
             &if is_selected {
@@ -217,7 +232,7 @@ pub(crate) fn draw_frames(
                 &palette.frame_border
             },
         );
-        cr.set_line_width(if is_selected { 2.5 } else { 1.5 });
+        cr.set_line_width(stroke_width(is_selected, zoom));
         cr.set_dash(&[8.0, 5.0], 0.0);
         let _ = cr.stroke();
         let _ = cr.restore();
@@ -249,7 +264,7 @@ pub(crate) fn draw_connectors(
     context: &pango::Context,
     palette: &Palette,
     visible: Rect,
-    detailed: bool,
+    zoom: f64,
     selected: Option<&SceneSelection>,
 ) {
     for connector in &notebook.connectors {
@@ -262,7 +277,9 @@ pub(crate) fn draw_connectors(
 
         let start = border_point(from_rect, to_rect.center());
         let end = border_point(to_rect, from_rect.center());
-        let label = detailed.then_some(connector.label.as_deref()).flatten();
+        let label = (zoom >= DETAIL_ZOOM)
+            .then_some(connector.label.as_deref())
+            .flatten();
         let bounds = line_bounds(start, end, if label.is_some() { 180.0 } else { 32.0 });
         if !rects_intersect(bounds, visible) {
             continue;
@@ -273,17 +290,8 @@ pub(crate) fn draw_connectors(
         );
 
         let _ = cr.save();
-        if is_selected {
-            set_color(cr, &with_alpha(&palette.accent, 0.24));
-            cr.set_line_width(7.0);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.move_to(start.x, start.y);
-            cr.line_to(end.x, end.y);
-            let _ = cr.stroke();
-        }
-
         set_color(cr, &palette.accent);
-        cr.set_line_width(if is_selected { 3.0 } else { 2.2 });
+        cr.set_line_width(stroke_width(is_selected, zoom));
         cr.set_line_cap(cairo::LineCap::Round);
         if connector.kind.is_dashed() {
             cr.set_dash(&[10.0, 7.0], 0.0);
@@ -323,7 +331,7 @@ pub(crate) fn draw_connectors(
 
             let background = Rect::new(x - 7.0, y - 3.0, width + 14.0, height + 6.0);
             let _ = cr.save();
-            rounded_rect(cr, background, 8.0);
+            rounded_rect(cr, background, FACE_RADIUS);
             set_color(cr, &palette.label_background);
             let _ = cr.fill();
             let _ = cr.restore();
@@ -355,7 +363,7 @@ pub(crate) fn draw_hud(
             pill_width as f32,
             pill_height as f32,
         ));
-        rounded_rect(&cr, pill, 8.0);
+        rounded_rect(&cr, pill, FACE_RADIUS);
         set_color(&cr, &palette.hud_background);
         let _ = cr.fill();
     }
@@ -392,60 +400,76 @@ pub(crate) fn type_label(face: &Face) -> String {
     }
 }
 
-pub(crate) fn draw_source_link_button(
+pub(super) fn draw_title_bar(
     cr: &cairo::Context,
     context: &pango::Context,
     face: &Face,
+    has_jump: bool,
+    status: super::status::FaceStatus,
     palette: &Palette,
 ) {
-    let rect = jump_button_rect(face);
     let _ = cr.save();
-    rounded_rect(cr, rect, 7.0);
-    set_color(cr, &with_alpha(&palette.accent, 0.16));
-    let _ = cr.fill_preserve();
-    set_color(cr, &with_alpha(&palette.accent, 0.55));
+    let height = TITLE_HEIGHT.min(face.rect.height);
+    cr.rectangle(face.rect.x, face.rect.y, face.rect.width, height);
+    cr.clip();
+    let separator_y = face.rect.y + height - 0.5;
+    cr.move_to(face.rect.x, separator_y);
+    cr.line_to(face.rect.right(), separator_y);
     cr.set_line_width(1.0);
+    set_color(cr, &palette.separator);
     let _ = cr.stroke();
 
-    let layout = markdown::one_line_layout(context, "↗", rect.width - 4.0, 11.0, true);
-    let (width, height) = layout.pixel_size();
-    show_layout(
-        cr,
-        &layout,
-        rect.x + (rect.width - width as f64) / 2.0,
-        rect.y + (rect.height - height as f64) / 2.0,
-        &palette.accent,
-    );
-    let _ = cr.restore();
-}
-
-pub(crate) fn draw_copy_button(
-    cr: &cairo::Context,
-    _context: &pango::Context,
-    face: &Face,
-    palette: &Palette,
-) {
-    let rect = code_copy_button_rect(face);
-    let _ = cr.save();
-    rounded_rect(cr, rect, 7.0);
-    set_color(cr, &with_alpha(&palette.accent, 0.16));
-    let _ = cr.fill_preserve();
-    set_color(cr, &with_alpha(&palette.accent, 0.55));
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-
-    // 两个错位小方框表示“复制”。
-    let back = Rect::new(rect.x + 6.0, rect.y + 5.0, 8.0, 9.0);
-    let front = Rect::new(rect.x + 9.0, rect.y + 8.0, 8.0, 9.0);
-    set_color(cr, &palette.accent);
-    cr.set_line_width(1.3);
-    rounded_rect(cr, back, 1.5);
-    let _ = cr.stroke();
-    rounded_rect(cr, front, 1.5);
-    set_color(cr, &palette.card);
-    let _ = cr.fill_preserve();
-    set_color(cr, &palette.accent);
-    let _ = cr.stroke();
+    let left = face.rect.x + FACE_PADDING;
+    let mut right = face.rect.right() - FACE_PADDING;
+    if has_jump || matches!(face.kind, FaceKind::Code { .. }) {
+        let button = title_button_rect(face);
+        right = button.x - FACE_PADDING;
+        set_color(cr, &palette.accent);
+        if has_jump {
+            cr.move_to(button.x + 3.5, button.y + 12.5);
+            cr.line_to(button.x + 12.5, button.y + 3.5);
+            cr.move_to(button.x + 5.5, button.y + 3.5);
+            cr.line_to(button.x + 12.5, button.y + 3.5);
+            cr.line_to(button.x + 12.5, button.y + 10.5);
+        } else {
+            cr.rectangle(button.x + 2.5, button.y + 2.5, 8.0, 8.0);
+            let _ = cr.stroke();
+            cr.rectangle(button.x + 5.5, button.y + 5.5, 8.0, 8.0);
+            set_color(cr, &palette.card);
+            let _ = cr.fill_preserve();
+            set_color(cr, &palette.accent);
+        }
+        let _ = cr.stroke();
+    }
+    let center = face.rect.y + height / 2.0;
+    let available = right - left;
+    if available > 150.0 || (available > 100.0 && status.label().is_some()) {
+        let detail = status
+            .label()
+            .map(str::to_owned)
+            .unwrap_or_else(|| type_label(face));
+        let layout = markdown::one_line_layout(context, &detail, available * 0.4, 8.0, false);
+        let (width, height) = layout.pixel_size();
+        right -= width as f64;
+        show_layout(
+            cr,
+            &layout,
+            right,
+            center - height as f64 / 2.0,
+            &palette.dim,
+        );
+        right -= 2.0 * FACE_PADDING;
+    }
+    if right > left {
+        let title = markdown::one_line_layout(context, &face.title, right - left, 9.0, true);
+        show_layout(
+            cr,
+            &title,
+            left,
+            center - title.pixel_size().1 as f64 / 2.0,
+            &palette.title,
+        );
+    }
     let _ = cr.restore();
 }
 
@@ -622,21 +646,19 @@ pub(crate) fn draw_web_page(
 pub(crate) fn draw_macro_button(
     cr: &cairo::Context,
     context: &pango::Context,
-    face: &Face,
     enabled: bool,
     command: &str,
-    area: Rect,
+    button: Rect,
     palette: &Palette,
 ) {
-    let button = macro_button_rect(face);
     if button.width <= 2.0 || button.height <= 2.0 {
         return;
     }
     let _ = cr.save();
-    cr.rectangle(area.x, area.y, area.width, area.height);
+    cr.rectangle(button.x, button.y, button.width, button.height);
     cr.clip();
 
-    rounded_rect(cr, button, 10.0);
+    rounded_rect(cr, button, FACE_RADIUS);
     set_color(
         cr,
         &if enabled {
@@ -654,7 +676,7 @@ pub(crate) fn draw_macro_button(
             with_alpha(&palette.code_border, 1.0)
         },
     );
-    cr.set_line_width(1.3);
+    cr.set_line_width(1.0);
     let _ = cr.stroke();
 
     let label = if !enabled {
@@ -664,33 +686,43 @@ pub(crate) fn draw_macro_button(
     } else {
         "▶ 运行宏"
     };
-    let label_layout =
-        markdown::plain_layout(context, label, button.width - 32.0, 13.0, true, true);
-    let (_label_width, label_height) = label_layout.pixel_size();
+    let width = (button.width - 2.0 * FACE_PADDING).max(1.0);
+    let label_layout = markdown::one_line_layout(context, label, width, 13.0, true);
+    label_layout.set_alignment(pango::Alignment::Center);
+    let label_height = label_layout.pixel_size().1 as f64;
+    let available = (button.height - label_height - 3.0 * FACE_PADDING).max(0.0);
 
     // 未启用时仍展示脚本内容（包括注释），只是不能点击执行。
     let hint = if !command.trim().is_empty() {
-        let lines: Vec<&str> = command.lines().take(4).collect();
-        let truncated = command.lines().count() > lines.len();
-        let mut text = lines.join("\n");
-        if truncated {
+        let mut lines = command.lines();
+        let mut text = lines.by_ref().take(4).collect::<Vec<_>>().join("\n");
+        if lines.next().is_some() {
             text.push_str("\n…");
         }
         text
     } else {
         "开启后可在检查器中编辑多行脚本与 # 注释".to_string()
     };
-    let hint_layout =
-        markdown::plain_layout(context, &hint, button.width - 32.0, 9.5, false, false);
+    let hint_layout = pango::Layout::new(context);
+    hint_layout.set_text(&hint);
+    hint_layout.set_font_description(Some(&markdown::code_font_description()));
+    hint_layout.set_width((width * pango::SCALE as f64) as i32);
+    hint_layout.set_height((available * pango::SCALE as f64) as i32);
+    hint_layout.set_wrap(pango::WrapMode::WordChar);
+    hint_layout.set_ellipsize(pango::EllipsizeMode::End);
     let hint_height = hint_layout.pixel_size().1 as f64;
-    let preview_height = hint_height.min((button.height - label_height as f64 - 32.0).max(0.0));
-
-    let total_height = label_height as f64 + 10.0 + preview_height;
-    let top = button.y + (button.height - total_height).max(8.0) / 2.0;
+    let show_hint = hint_height <= available;
+    let total_height = label_height
+        + if show_hint {
+            FACE_PADDING + hint_height
+        } else {
+            0.0
+        };
+    let top = button.y + (button.height - total_height) / 2.0;
     show_layout(
         cr,
         &label_layout,
-        button.x + 16.0,
+        button.x + FACE_PADDING,
         top,
         if enabled {
             &palette.accent
@@ -699,22 +731,15 @@ pub(crate) fn draw_macro_button(
         },
     );
 
-    let _ = cr.save();
-    cr.rectangle(
-        button.x + 14.0,
-        top + label_height as f64 + 8.0,
-        button.width - 28.0,
-        preview_height.max(1.0),
-    );
-    cr.clip();
-    show_layout(
-        cr,
-        &hint_layout,
-        button.x + 16.0,
-        top + label_height as f64 + 10.0,
-        &palette.dim,
-    );
-    let _ = cr.restore();
+    if show_hint {
+        show_layout(
+            cr,
+            &hint_layout,
+            button.x + FACE_PADDING,
+            top + label_height + FACE_PADDING,
+            &palette.code,
+        );
+    }
     let _ = cr.restore();
 }
 
@@ -738,7 +763,7 @@ pub(crate) fn draw_marquee(
     let _ = cr.fill();
     set_color(&cr, &palette.accent);
     let zoom = zoom.max(0.0001);
-    cr.set_line_width(1.5 / zoom);
+    cr.set_line_width(1.0 / zoom);
     cr.set_dash(&[6.0 / zoom, 4.0 / zoom], 0.0);
     cr.rectangle(rect.x, rect.y, rect.width, rect.height);
     let _ = cr.stroke();
@@ -757,10 +782,10 @@ pub(crate) fn draw_resize_handle(cr: &cairo::Context, face: Rect, zoom: f64, pal
         size,
     );
 
-    rounded_rect(cr, handle, 2.5 / zoom);
+    rounded_rect(cr, handle, FACE_RADIUS / zoom);
     set_color(cr, &palette.accent);
     let _ = cr.fill_preserve();
-    cr.set_line_width(1.5 / zoom);
+    cr.set_line_width(1.0 / zoom);
     set_color(cr, &palette.card);
     let _ = cr.stroke();
 }

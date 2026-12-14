@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Notree
+GenericName=Repository Notes
+GenericName[zh_CN]=仓库笔记
+Comment=Connect notes, source code and media on an infinite canvas
+Comment[zh_CN]=在无限画布上组织笔记、源码和多媒体
+Exec=notree --choose-workspace
+Icon=io.github.yunqinglt.Notree
+Terminal=false
+Categories=Office;GTK;
+Keywords=Notes;Markdown;Canvas;Git;Source;
+Keywords[zh_CN]=笔记;画布;仓库;源码;Markdown;Git;

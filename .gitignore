@@ -1,3 +1,8 @@
 /target/
 /.notree-state/
 /crash.log
+/pkg/
+/src/
+/notree-*.pkg.tar.*
+/notree-*.src.tar.*
+/notree-*.tar.gz

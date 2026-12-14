@@ -423,23 +423,27 @@ fn toast(overlay: &adw::ToastOverlay, message: &str) {
 pub fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
-        ".canvas-toolbar { \
-             background-color: alpha(@window_bg_color, 0.72); \
-             background-image: linear-gradient(to bottom, alpha(@window_fg_color, 0.11), alpha(@window_fg_color, 0.02) 38%, alpha(@window_fg_color, 0.055)); \
-             border: 1px solid alpha(@window_fg_color, 0.17); \
-             border-radius: 14px; \
-             padding: 5px; \
+        ".canvas-toolbar, .canvas-inspector { \
+             border: 1px solid alpha(@theme_fg_color, 0.17); \
+             border-radius: 2px; \
+             box-shadow: none; \
+         } \
+         .canvas-inspector { background: @theme_bg_color; } \
+         .canvas-toolbar { \
+             background: alpha(@theme_bg_color, 0.72); \
              backdrop-filter: blur(24px) saturate(1.15); \
-             box-shadow: 0 8px 24px alpha(black, 0.26), inset 0 1px alpha(white, 0.14); \
+             padding: 5px; \
          } \
          .canvas-toolbar button { \
              min-width: 30px; \
              min-height: 30px; \
              padding: 2px; \
-             border-radius: 8px; \
+             border-radius: 2px; \
+             background-image: none; \
+             box-shadow: none; \
          } \
          .canvas-toolbar separator { \
-             background: alpha(@window_fg_color, 0.12); \
+             background: alpha(@theme_fg_color, 0.12); \
          } \
          .find-bar { \
              background-color: alpha(@headerbar_bg_color, 0.97); \
