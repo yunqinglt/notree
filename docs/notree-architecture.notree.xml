@@ -241,7 +241,6 @@ Rust 工作区生成 `notree`，应用 ID 为 `io.github.yunqinglt.Notree`。
       <note format="markdown"><![CDATA[
 # 待定事项
 
-- **许可证**：倾向 GPL-3.0-or-later（与 GNOME、Poppler 生态相容），待确认。
 - **Markdown 子集**：M1 覆盖标题、强调、列表、代码块、链接；表格与内嵌图片后置。
 - **自动保存默认值**：2 秒防抖是否合适；是否允许关闭仓库内自动写盘。
 - **自定义笔记目录**：发现规则支持任意位置的 `.notree.xml`，新建默认 `docs/`，UX 待验证。
@@ -424,6 +423,8 @@ scripts/run-default-theme.sh light /path/to/repo
     <face id="f_build" type="note" title="构建与测试" x="4080" y="2140" width="640" height="500">
       <note format="markdown"><![CDATA[
 # 构建与安装
+
+**许可证**：Notree 采用 `GPL-3.0-only`，全文见仓库根目录的 `LICENSE`。
 
 **Arch Linux（x86_64）**：下载同一版的 `SHA256SUMS` 和安装包，在下载目录执行：
 

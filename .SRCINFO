@@ -1,10 +1,10 @@
 pkgbase = notree
 	pkgdesc = Local canvas notebook for Git repositories, Markdown and source references
 	pkgver = 0.1.0
-	pkgrel = 1
+	pkgrel = 2
 	url = https://github.com/yunqinglt/notree
 	arch = x86_64
-	license = LicenseRef-Notree
+	license = GPL-3.0-only
 	checkdepends = desktop-file-utils
 	makedepends = cargo
 	makedepends = cmake
@@ -23,6 +23,8 @@ pkgbase = notree
 	options = !debug
 	options = !lto
 	source = https://github.com/yunqinglt/notree/releases/download/v0.1.0/notree-0.1.0.tar.gz
+	source = LICENSE::https://www.gnu.org/licenses/gpl-3.0.txt
 	sha256sums = 9d0dac89b61dae8bc1618f9b7b73b865f6d28c3f7b2713584ac990dddd1551eb
+	sha256sums = 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
 
 pkgname = notree

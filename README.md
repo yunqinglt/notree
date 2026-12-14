@@ -22,4 +22,4 @@ cargo test --workspace                     # 运行测试
 
 ## 许可证
 
-尚未确定（倾向 GPL-3.0-or-later）。
+Notree 采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）。
